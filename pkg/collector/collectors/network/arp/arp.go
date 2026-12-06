@@ -94,8 +94,9 @@ func (c *Collector) Collect(_ context.Context) error {
 		return err
 	}
 
-	lines := strings.Split(string(b[:len(b)-1]), "\n")
-	if len(lines) == 0 {
+	// the first line is the header
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if len(lines) < 2 {
 		return nil
 	}
 	now := time.Now()

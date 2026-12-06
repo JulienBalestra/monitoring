@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -44,6 +45,10 @@ const (
 	hostTagsTimeout  = time.Second * 5
 	hostTagsRefresh  = time.Hour
 	hostTagsMinRetry = time.Minute
+
+	// on a typical series payload, the default level is about 3.5 times cheaper than zlib.BestCompression,
+	// for a payload about 12% bigger: 2.5% of the JSON size instead of 2.2%
+	compressionLevel = zlib.DefaultCompression
 )
 
 type Config struct {
@@ -82,6 +87,11 @@ type Client struct {
 
 	ChanSeries chan metrics.Series
 	Stats      *ClientMetrics
+
+	// zw compresses the series payloads, protected by zmu: SendSeries runs from Run and from MetricClientShutdown.
+	// It is reused because a zlib writer allocates about 800KB.
+	zmu sync.Mutex
+	zw  *zlib.Writer
 }
 
 func NewClient(conf *Config) *Client {
@@ -228,6 +238,7 @@ func (c *Client) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			c.drainChanSeries(store)
 			storeLen := store.Len()
 			if storeLen > 0 {
 				zctx := zap.L().With(
@@ -248,6 +259,9 @@ func (c *Client) Run(ctx context.Context) {
 			return
 
 		case s := <-c.ChanSeries:
+			if !finitePoints(&s) {
+				continue
+			}
 			aggregateCount := store.Aggregate(&s)
 			c.Stats.Lock()
 			c.Stats.StoreAggregations += float64(aggregateCount)
@@ -284,6 +298,41 @@ func (c *Client) Run(ctx context.Context) {
 				zap.Int("garbageCollected", gc),
 				zap.Float64("garbageCollectionThreshold", gcThreshold),
 			)
+		}
+	}
+}
+
+// finitePoints removes the NaN and infinite points of s, and reports if points remain.
+// JSON can't encode them: a single one would fail every send of the store, until it ages out.
+func finitePoints(s *metrics.Series) bool {
+	i := 0
+	for _, p := range s.Points {
+		if math.IsNaN(p[0]) || math.IsInf(p[0], 0) || math.IsNaN(p[1]) || math.IsInf(p[1], 0) {
+			continue
+		}
+		s.Points[i] = p
+		i++
+	}
+	if i < len(s.Points) {
+		zap.L().Debug("dropped non-finite points", zap.String("metric", s.Metric), zap.Int("points", len(s.Points)-i))
+	}
+	s.Points = s.Points[:i]
+	return i > 0
+}
+
+// drainChanSeries aggregates the series buffered in ChanSeries, without waiting for more.
+func (c *Client) drainChanSeries(store *metrics.AggregationStore) {
+	for {
+		select {
+		case s, ok := <-c.ChanSeries:
+			if !ok {
+				return
+			}
+			if finitePoints(&s) {
+				store.Aggregate(&s)
+			}
+		default:
+			return
 		}
 	}
 }
@@ -345,22 +394,13 @@ func (c *Client) SendSeries(ctx context.Context, series []metrics.Series) error 
 		return nil
 	}
 
-	var zb bytes.Buffer
-	w, err := zlib.NewWriterLevel(&zb, zlib.BestCompression)
-	if err != nil {
-		return err
-	}
-	err = json.NewEncoder(w).Encode(Payload{Series: series})
-	if err != nil {
-		return err
-	}
-	err = w.Close()
+	zb, err := c.compressSeries(series)
 	if err != nil {
 		return err
 	}
 	bodyLen := float64(zb.Len())
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.seriesURL, &zb)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.seriesURL, zb)
 	if err != nil {
 		return err
 	}
@@ -393,6 +433,32 @@ func (c *Client) SendSeries(ctx context.Context, series []metrics.Series) error 
 		return fmt.Errorf("failed to send series status code: %d: %v %s", resp.StatusCode, err, string(bodyBytes))
 	}
 	return fmt.Errorf("failed to send series status code: %d API=%q %s", resp.StatusCode, apiKey, string(bodyBytes))
+}
+
+// compressSeries returns the zlib compressed JSON payload of series.
+func (c *Client) compressSeries(series []metrics.Series) (*bytes.Buffer, error) {
+	// a new buffer for each request: the HTTP transport may still read the body after the response
+	zb := &bytes.Buffer{}
+	c.zmu.Lock()
+	defer c.zmu.Unlock()
+	if c.zw == nil {
+		w, err := zlib.NewWriterLevel(zb, compressionLevel)
+		if err != nil {
+			return nil, err
+		}
+		c.zw = w
+	} else {
+		c.zw.Reset(zb)
+	}
+	err := json.NewEncoder(c.zw).Encode(Payload{Series: series})
+	if err != nil {
+		return nil, err
+	}
+	err = c.zw.Close()
+	if err != nil {
+		return nil, err
+	}
+	return zb, nil
 }
 
 func (c *Client) SendLogs(ctx context.Context, buffer *bytes.Buffer) error {
@@ -448,7 +514,7 @@ func (c *Client) MetricClientUp(host string, tags ...string) {
 	c.ChanSeries <- metrics.Series{
 		Metric: "client.up",
 		Type:   metrics.TypeGauge,
-		Points: [][]float64{
+		Points: [][2]float64{
 			{
 				float64(time.Now().Unix()),
 				1,
@@ -464,7 +530,7 @@ func (c *Client) MetricClientShutdown(ctx context.Context, host string, tags ...
 		{
 			Metric: "client.shutdown",
 			Type:   metrics.TypeGauge,
-			Points: [][]float64{
+			Points: [][2]float64{
 				{
 					float64(time.Now().Unix()),
 					1,

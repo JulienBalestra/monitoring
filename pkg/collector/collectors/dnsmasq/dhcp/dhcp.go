@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/JulienBalestra/monitoring/pkg/collector"
@@ -132,7 +131,7 @@ func (c *Collector) Collect(_ context.Context) error {
 			)
 			continue
 		}
-		macAddress = strings.ReplaceAll(macAddress, ":", "-")
+		macAddress = macvendor.NormaliseMacAddress(macAddress)
 		macAddressTag := tagger.NewTagUnsafe("mac", macAddress)
 		vendorTag := tagger.NewTagUnsafe("vendor", macvendor.GetVendorWithMacOrUnknown(macAddress))
 		ipAddressTag := tagger.NewTagUnsafe("ip", ipAddress)

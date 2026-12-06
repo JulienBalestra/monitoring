@@ -29,12 +29,12 @@ The Datadog API format, produced from samples:
 
 ```go
 type Series struct {
-    Metric   string      `json:"metric"`
-    Points   [][]float64 `json:"points"`     // [[timestamp, value], ...]
-    Type     string      `json:"type,omitempty"`     // "gauge" or "count"
-    Interval float64     `json:"interval,omitempty"` // seconds (count only)
-    Host     string      `json:"host"`
-    Tags     []string    `json:"tags,omitempty"`
+    Metric   string       `json:"metric"`
+    Points   [][2]float64 `json:"points"`             // [[timestamp, value], ...]
+    Type     string       `json:"type,omitempty"`     // "gauge" or "count"
+    Interval float64      `json:"interval,omitempty"` // seconds (count only)
+    Host     string       `json:"host"`
+    Tags     []string     `json:"tags,omitempty"`
 }
 ```
 
@@ -68,13 +68,15 @@ Computes the delta between the current and previous sample (by hash). Only sends
 
 Like `Count`, but silently resets on negative deltas instead of returning an error. Useful for counters that can reset (e.g., WireGuard transfer bytes after interface restart).
 
-#### `Incr(sample)`
+#### `Incr(sample)` / `IncrWithInterval(sample, interval)`
 
-For values that are already a delta per collection (e.g., DNS query counts parsed since the last collection). From the second call on, sends `Value` as a count over the interval since the previous call. The first call only stores the sample, so its value is never sent. A zero value sends nothing.
+For values that are already a delta, not a running total. A zero value sends nothing, a negative value returns an error.
+- `IncrWithInterval` sends `Value` as a count over `interval`, the window it was counted in (e.g., the DNS queries logged during a collect interval). It keeps no state for the series.
+- `Incr` sends `Value` as a count over the time since the previous call of the same series; the first call has no interval.
 
 #### `Purge()`
 
-Removes the counter and deviation entries older than `maxAge` (default 12 hours) and returns how many were removed, as `(counts, deviations float64)`. It does nothing until `maxAge` has passed since the last purge, so it is cheap to call on every collection. Long-running collectors should call it to prevent unbounded memory growth.
+`Measures` keeps the value and time of each series, not the whole sample: its tags are not retained between collections. `Purge` removes the counter and deviation entries older than `maxAge` (default 12 hours) and returns how many were removed, as `(counts, deviations float64)`. It does nothing until `maxAge` has passed since the last purge, so it is cheap to call on every collection. Long-running collectors should call it to prevent unbounded memory growth.
 
 #### `Delete(sample)` / `GetTotalSubmittedSeries()`
 
@@ -87,7 +89,7 @@ Samples are identified by an FNV hash of:
 - Host
 - Sorted tags
 
-The strings are hashed back to back, without separator. `Hash()` sorts `Tags` in place, which reorders the caller's slice.
+A `0xff` byte, which never appears in UTF-8, separates the strings: `"ab"+"c"` and `"a"+"bc"` don't collide. `Hash()` sorts `Tags` in place, which reorders the caller's slice.
 
 This hash is used as the key for both counter tracking (previous values for delta computation) and deviation detection (previous values for change detection).
 
@@ -98,11 +100,11 @@ The `AggregationStore` lives in the Datadog client goroutine and batches series 
 ### Flow
 
 1. Series arrive on `ChanSeries` from collectors
-2. `Aggregate()` merges series with matching FNV hash (metric + host + type + interval + tags) by appending their points
+2. Points with a NaN or infinite value are dropped: JSON can't encode them, and a single one would fail every send. `Aggregate()` merges series with matching FNV hash (metric + host + type + interval + tags) by appending their points
 3. On send-interval tick: all aggregated series are flushed via `SendSeries()`, in one request
 4. On success: store is reset (pre-allocated to 90% of previous size). After the first success, a goroutine starts sending the host tags, if any, then refreshes them hourly.
 5. On failure: `SentSeriesErrors` is incremented and garbage collection removes points older than 1 hour
-6. On context cancellation: the pending series are flushed once, with a 5s timeout
+6. On context cancellation: the series still buffered in `ChanSeries` are aggregated, then the pending series are flushed once, with a 5s timeout
 
 ### Garbage Collection
 
@@ -113,7 +115,7 @@ When a send fails, `GarbageCollect()` removes individual data points with timest
 Series are sent to `https://api.datadoghq.com/api/v1/series` as:
 
 - **Method**: POST
-- **Body**: JSON `{"series": [...]}` compressed with zlib (best compression)
+- **Body**: JSON `{"series": [...]}` compressed with zlib (default level, one reused compressor)
 - **Headers**: `Content-Type: application/json`, `Content-Encoding: deflate`
 - **Authentication**: API key in query parameter
 

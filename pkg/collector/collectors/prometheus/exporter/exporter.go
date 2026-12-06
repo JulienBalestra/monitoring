@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/JulienBalestra/monitoring/pkg/collector"
@@ -146,11 +147,11 @@ func (c *Collector) getMetricsFamily(req *http.Request) (map[string]*dto.MetricF
 				}
 				return families, fmt.Errorf("reading metric family protocol buffer failed: %v", err)
 			}
-			functions, ok := c.metricsMap[*mf.Name]
+			functions, ok := c.metricsMap[mf.GetName()]
 			if !ok {
 				continue
 			}
-			families[*mf.Name] = mf
+			families[mf.GetName()] = mf
 			for _, f := range functions {
 				f(mf)
 			}
@@ -179,7 +180,7 @@ func (c *Collector) getMetricsFamily(req *http.Request) (map[string]*dto.MetricF
 			zap.L().Debug("missing metric", zap.String("name", name))
 			continue
 		}
-		families[*mf.Name] = mf
+		families[mf.GetName()] = mf
 		for _, f := range functions {
 			f(mf)
 		}
@@ -189,13 +190,13 @@ func (c *Collector) getMetricsFamily(req *http.Request) (map[string]*dto.MetricF
 
 func (c *Collector) getTagsFromLabels(tags []string, labels []*dto.LabelPair) []string {
 	for _, elt := range labels {
-		if *elt.Value == "" {
+		if elt.GetValue() == "" {
 			continue
 		}
-		if *elt.Name == "" {
+		if elt.GetName() == "" {
 			continue
 		}
-		tags = append(tags, *elt.Name+":"+*elt.Value)
+		tags = append(tags, elt.GetName()+":"+elt.GetValue())
 	}
 	// the quantile: and le: tags are appended to the result in a loop, they must not share a backing array
 	return slices.Clip(tags)
@@ -220,13 +221,18 @@ func (c *Collector) Collect(ctx context.Context) error {
 		return err
 	}
 	tags := c.Tags()
+	// the getters of the protocol buffers are nil safe: a malformed exporter doesn't panic the collector
 	for _, mf := range families {
-		switch *mf.Type {
+		name := mf.GetName()
+		switch mf.GetType() {
 		case dto.MetricType_COUNTER:
 			for _, m := range mf.Metric {
+				if m.GetCounter() == nil || m.GetCounter().Value == nil {
+					continue
+				}
 				_ = c.measures.CountWithNegativeReset(&metrics.Sample{
-					Name:  *mf.Name,
-					Value: *m.Counter.Value,
+					Name:  name,
+					Value: m.GetCounter().GetValue(),
 					Time:  now,
 					Host:  c.conf.Host,
 					Tags:  c.getTagsFromLabels(tags, m.Label),
@@ -234,9 +240,12 @@ func (c *Collector) Collect(ctx context.Context) error {
 			}
 		case dto.MetricType_GAUGE:
 			for _, m := range mf.Metric {
+				if m.GetGauge() == nil || m.GetGauge().Value == nil {
+					continue
+				}
 				c.measures.GaugeDeviation(&metrics.Sample{
-					Name:  *mf.Name,
-					Value: *m.Gauge.Value,
+					Name:  name,
+					Value: m.GetGauge().GetValue(),
 					Time:  now,
 					Host:  c.conf.Host,
 					Tags:  c.getTagsFromLabels(tags, m.Label),
@@ -245,17 +254,20 @@ func (c *Collector) Collect(ctx context.Context) error {
 
 		case dto.MetricType_SUMMARY:
 			for _, m := range mf.Metric {
-				count, sum := float64(*m.Summary.SampleCount), *m.Summary.SampleSum
+				if m.GetSummary() == nil || m.GetSummary().SampleCount == nil || m.GetSummary().SampleSum == nil {
+					continue
+				}
+				count, sum := float64(m.GetSummary().GetSampleCount()), m.GetSummary().GetSampleSum()
 				labelsAsTags := c.getTagsFromLabels(tags, m.Label)
 				_ = c.measures.CountWithNegativeReset(&metrics.Sample{
-					Name:  *mf.Name + ".count",
+					Name:  name + ".count",
 					Value: count,
 					Time:  now,
 					Host:  c.conf.Host,
 					Tags:  labelsAsTags,
 				})
 				c.measures.GaugeDeviation(&metrics.Sample{
-					Name:  *mf.Name + ".sum",
+					Name:  name + ".sum",
 					Value: sum,
 					Time:  now,
 					Host:  c.conf.Host,
@@ -263,11 +275,11 @@ func (c *Collector) Collect(ctx context.Context) error {
 				}, c.conf.CollectInterval*2)
 				for _, q := range m.Summary.Quantile {
 					c.measures.GaugeDeviation(&metrics.Sample{
-						Name:  *mf.Name,
-						Value: *q.Value,
+						Name:  name,
+						Value: q.GetValue(),
 						Time:  now,
 						Host:  c.conf.Host,
-						Tags:  append(labelsAsTags, fmt.Sprintf("quantile:%g", *q.Quantile)),
+						Tags:  append(labelsAsTags, "quantile:"+strconv.FormatFloat(q.GetQuantile(), 'g', -1, 64)),
 					}, c.conf.CollectInterval*2)
 				}
 				if count == 0 || sum == 0 {
@@ -275,7 +287,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 				}
 				// avoid NaN value
 				c.measures.GaugeDeviation(&metrics.Sample{
-					Name:  *mf.Name + ".avg",
+					Name:  name + ".avg",
 					Value: sum / count,
 					Time:  now,
 					Host:  c.conf.Host,
@@ -285,17 +297,20 @@ func (c *Collector) Collect(ctx context.Context) error {
 
 		case dto.MetricType_HISTOGRAM:
 			for _, m := range mf.Metric {
-				count, sum := float64(*m.Histogram.SampleCount), *m.Histogram.SampleSum
+				if m.GetHistogram() == nil || m.GetHistogram().SampleCount == nil || m.GetHistogram().SampleSum == nil {
+					continue
+				}
+				count, sum := float64(m.GetHistogram().GetSampleCount()), m.GetHistogram().GetSampleSum()
 				labelsAsTags := c.getTagsFromLabels(tags, m.Label)
 				_ = c.measures.CountWithNegativeReset(&metrics.Sample{
-					Name:  *mf.Name + ".count",
+					Name:  name + ".count",
 					Value: count,
 					Time:  now,
 					Host:  c.conf.Host,
 					Tags:  labelsAsTags,
 				})
 				c.measures.GaugeDeviation(&metrics.Sample{
-					Name:  *mf.Name + ".sum",
+					Name:  name + ".sum",
 					Value: sum,
 					Time:  now,
 					Host:  c.conf.Host,
@@ -303,11 +318,11 @@ func (c *Collector) Collect(ctx context.Context) error {
 				}, c.conf.CollectInterval*2)
 				for _, b := range m.Histogram.Bucket {
 					c.measures.GaugeDeviation(&metrics.Sample{
-						Name:  *mf.Name,
-						Value: float64(*b.CumulativeCount),
+						Name:  name,
+						Value: float64(b.GetCumulativeCount()),
 						Time:  now,
 						Host:  c.conf.Host,
-						Tags:  append(labelsAsTags, fmt.Sprintf("le:%g", *b.UpperBound)),
+						Tags:  append(labelsAsTags, "le:"+strconv.FormatFloat(b.GetUpperBound(), 'g', -1, 64)),
 					}, c.conf.CollectInterval*2)
 				}
 				if count == 0 || sum == 0 {
@@ -315,7 +330,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 				}
 				// avoid NaN value
 				c.measures.GaugeDeviation(&metrics.Sample{
-					Name:  *mf.Name + ".avg",
+					Name:  name + ".avg",
 					Value: sum / count,
 					Time:  now,
 					Host:  c.conf.Host,
@@ -324,5 +339,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 			}
 		}
 	}
+	// label values can change, like the gRPC methods: forget the series not seen for a while
+	c.measures.Purge()
 	return nil
 }

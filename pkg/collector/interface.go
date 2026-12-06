@@ -159,7 +159,8 @@ func RunCollection(ctx context.Context, c Collector) error {
 				continue
 			}
 			runSuccess++
-			zctx.Info("ok", zap.Uint64("s", uint64(collectionSeries)))
+			// debug: at info, each collection logs a line, forwarded to Datadog
+			zctx.Debug("ok", zap.Uint64("s", uint64(collectionSeries)))
 		}
 	}
 }

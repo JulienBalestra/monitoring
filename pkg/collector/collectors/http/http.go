@@ -110,7 +110,8 @@ func (c *Collector) Collect(ctx context.Context) error {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	tags := c.Tags()
-	ipAddress := u.Host
+	// Hostname: Host includes the port
+	ipAddress := u.Hostname()
 	if net.ParseIP(ipAddress) == nil {
 		ipAddress = "none"
 	}

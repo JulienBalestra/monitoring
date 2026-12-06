@@ -23,7 +23,7 @@ func main() {
 	series := []metrics.Series{
 		{
 			Metric: "custom.metrics",
-			Points: [][]float64{
+			Points: [][2]float64{
 				{
 					float64(time.Now().Add(-time.Second * 30).Unix()),
 					1,

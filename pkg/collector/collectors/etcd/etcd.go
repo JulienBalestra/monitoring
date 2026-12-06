@@ -28,25 +28,27 @@ func NewEtcd(conf *collector.Config) collector.Collector {
 	}
 	_ = collector.WithDefaults(c)
 	c.exporter = exporter.NewPrometheusExporter(conf).(*exporter.Collector)
-	c.exporter.AddMappingFunction(metricDiskWallWrites, func(family *dto.MetricFamily) {
-		*family.Type = dto.MetricType_COUNTER
-		for _, m := range family.Metric {
-			m.Counter = &dto.Counter{
-				Value: m.Gauge.Value,
-			}
-			m.Gauge = nil
-		}
-	})
-	c.exporter.AddMappingFunction(metricPutBytes, func(family *dto.MetricFamily) {
-		*family.Type = dto.MetricType_COUNTER
-		for _, m := range family.Metric {
-			m.Counter = &dto.Counter{
-				Value: m.Gauge.Value,
-			}
-			m.Gauge = nil
-		}
-	})
+	c.exporter.AddMappingFunction(metricDiskWallWrites, gaugeToCounter)
+	c.exporter.AddMappingFunction(metricPutBytes, gaugeToCounter)
 	return c
+}
+
+// gaugeToCounter makes a counter of a gauge family: etcd exposes some totals as gauges.
+// Other types, like a counter in a later etcd version, are kept as is.
+func gaugeToCounter(family *dto.MetricFamily) {
+	if family.GetType() != dto.MetricType_GAUGE {
+		return
+	}
+	family.Type = dto.MetricType_COUNTER.Enum()
+	for _, m := range family.Metric {
+		if m.Gauge == nil || m.Gauge.Value == nil {
+			continue
+		}
+		m.Counter = &dto.Counter{
+			Value: m.Gauge.Value,
+		}
+		m.Gauge = nil
+	}
 }
 
 func (c *Collector) SubmittedSeries() float64 {

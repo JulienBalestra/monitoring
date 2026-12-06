@@ -3,13 +3,13 @@ package raspberrypi
 import (
 	"context"
 	"errors"
-	"os"
 	"strconv"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/JulienBalestra/monitoring/pkg/metrics"
+	"github.com/JulienBalestra/monitoring/pkg/smallfile"
 
 	"github.com/JulienBalestra/monitoring/pkg/collector"
 )
@@ -77,12 +77,13 @@ func (c *Collector) Collect(_ context.Context) error {
 
 	// example content:
 	// 37552
-	temp, err := os.ReadFile(tempFile)
+	var buf [32]byte
+	temp, err := smallfile.Read(tempFile, buf[:])
 	if err != nil {
 		return err
 	}
 
-	t, err := strconv.ParseFloat(string(temp[:len(temp)-1]), 64)
+	t, err := strconv.ParseFloat(string(temp), 64)
 	if err != nil {
 		return err
 	}

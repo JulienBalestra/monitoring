@@ -43,7 +43,7 @@ make clean          # fmt, lint, import, test and vet, then remove bin/*
 make generate       # Regenerate the MAC vendor database
 ```
 
-`make generate` downloads the IEEE OUI list from `standards-oui.ieee.org` and writes `$GOPATH/src/github.com/JulienBalestra/monitoring/pkg/macvendor/generated/generated.go`. It needs `GOPATH` set, and the repository checked out at that path.
+`make generate` downloads the IEEE OUI list from `standards-oui.ieee.org` and writes `pkg/macvendor/generated/generated.go`; run it from the repository root. `go run pkg/macvendor/main/main.go -input oui.txt` uses a local copy of the list instead. The generated tables, a sorted array of prefixes and one string of vendor names, hold no pointers: the compiler initializes them statically, so they cost no heap, no startup time and no garbage collection work.
 
 ### CI
 

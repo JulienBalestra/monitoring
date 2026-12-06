@@ -18,10 +18,15 @@ import (
 	"go.uber.org/zap"
 )
 
+// DefaultChanSize buffers the series sent by the collectors to the Datadog client:
+// unbuffered, each series is a goroutine handoff, and the collectors block while the client sends a payload.
+const DefaultChanSize = 1024
+
 func NewDefaultConfig() *Config {
 	return &Config{
 		DatadogClientConfig: &datadog.Config{
 			ClientMetrics: &datadog.ClientMetrics{},
+			ChanSize:      DefaultChanSize,
 		},
 		ZapConfig: zapconfig.NewZapConfig(),
 	}

@@ -2,6 +2,7 @@ package wl
 
 import (
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/JulienBalestra/monitoring/pkg/datadog"
@@ -102,4 +103,16 @@ assoclist 00:00:00:00:00:01
 		})
 	}
 
+}
+
+func TestWirelessDevices(t *testing.T) {
+	devices := wirelessDevices(strings.NewReader(`Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
+ face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22
+  eth1: 0000    5.  -256.  -84.       0      4      0   1413      0        0
+ wl0.1: 0000    5.  -256.  -92.       0     15      0    656     14        0
+wlan0.2: 0000    5.  -256.  -92.       0     15      0    656     14        0
+
+ :
+`))
+	assert.Equal(t, []string{"eth1", "wl0.1", "wlan0.2"}, devices)
 }

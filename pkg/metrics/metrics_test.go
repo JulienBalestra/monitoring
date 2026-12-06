@@ -33,7 +33,7 @@ func TestMetricCount(t *testing.T) {
 			},
 			&Series{
 				Metric: "metric",
-				Points: [][]float64{
+				Points: [][2]float64{
 					{float64(now.Add(time.Second).Unix()), 1},
 				},
 				Type:     TypeCount,
@@ -60,7 +60,7 @@ func TestMetricCount(t *testing.T) {
 			},
 			&Series{
 				Metric: "metric",
-				Points: [][]float64{
+				Points: [][2]float64{
 					{float64(now.Add(time.Second).Unix()), 1},
 				},
 				Type:     TypeCount,
@@ -224,5 +224,108 @@ func BenchmarkSampleHash(b *testing.B) {
 		Host:  "host",
 		Tags:  []string{"one", "two"},
 	}
-	s.Hash()
+	b.ReportAllocs()
+	for b.Loop() {
+		s.Hash()
+	}
+}
+
+func TestMetricHashSeparator(t *testing.T) {
+	for name, tc := range map[string]struct {
+		one *Sample
+		two *Sample
+	}{
+		"name:host": {
+			&Sample{Name: "ab", Host: "c"},
+			&Sample{Name: "a", Host: "bc"},
+		},
+		"host:tag": {
+			&Sample{Name: "metric", Host: "host", Tags: []string{"a:b"}},
+			&Sample{Name: "metric", Host: "hosta:b"},
+		},
+		"tags": {
+			&Sample{Name: "metric", Host: "host", Tags: []string{"a:b", "c:d"}},
+			&Sample{Name: "metric", Host: "host", Tags: []string{"a:bc:d"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.NotEqual(t, tc.one.Hash(), tc.two.Hash())
+		})
+	}
+}
+
+func TestIncr(t *testing.T) {
+	now := time.Now()
+	ch := make(chan Series, 10)
+	m := NewMeasures(ch)
+	sample := func(v float64, after time.Duration) *Sample {
+		return &Sample{Name: "metric", Value: v, Time: now.Add(after), Host: "host", Tags: []string{"a:b"}}
+	}
+
+	// the first increment of a series is sent without interval
+	require.NoError(t, m.Incr(sample(3, 0)))
+	require.Len(t, ch, 1)
+	assert.Equal(t, Series{
+		Metric: "metric",
+		Points: [][2]float64{{float64(now.Unix()), 3}},
+		Type:   TypeCount,
+		Host:   "host",
+		Tags:   []string{"a:b"},
+	}, <-ch)
+
+	// then over the time since the previous increment
+	require.NoError(t, m.Incr(sample(2, 25*time.Second)))
+	require.Len(t, ch, 1)
+	s := <-ch
+	assert.Equal(t, 2., s.Points[0][1])
+	assert.Equal(t, 25., s.Interval)
+
+	// a zero increment sends nothing
+	require.NoError(t, m.Incr(sample(0, 30*time.Second)))
+	assert.Len(t, ch, 0)
+
+	// an increment at the same time is an error
+	assert.Error(t, m.Incr(sample(1, 30*time.Second)))
+	assert.Len(t, ch, 0)
+
+	// a negative increment is an error
+	assert.True(t, IsCountNegative(m.Incr(sample(-1, 40*time.Second))))
+	assert.Len(t, ch, 0)
+	assert.Equal(t, 2., m.GetTotalSubmittedSeries())
+}
+
+func TestIncrWithInterval(t *testing.T) {
+	now := time.Now()
+	ch := make(chan Series, 10)
+	m := NewMeasures(ch)
+	sample := func(v float64, after time.Duration) *Sample {
+		return &Sample{Name: "metric", Value: v, Time: now.Add(after), Host: "host", Tags: []string{"a:b"}}
+	}
+
+	// each increment is sent over the given interval, even an hour after the previous one
+	for _, after := range []time.Duration{0, time.Hour} {
+		require.NoError(t, m.IncrWithInterval(sample(3, after), 10*time.Second))
+		require.Len(t, ch, 1)
+		assert.Equal(t, Series{
+			Metric:   "metric",
+			Points:   [][2]float64{{float64(now.Add(after).Unix()), 3}},
+			Type:     TypeCount,
+			Interval: 10,
+			Host:     "host",
+			Tags:     []string{"a:b"},
+		}, <-ch)
+	}
+	// no state is kept
+	assert.Len(t, m.counter, 0)
+
+	// at the same time: two collectors' windows, both are sent
+	require.NoError(t, m.IncrWithInterval(sample(1, time.Hour), 10*time.Second))
+	assert.Len(t, ch, 1)
+	<-ch
+
+	require.NoError(t, m.IncrWithInterval(sample(0, 2*time.Hour), 10*time.Second))
+	assert.Len(t, ch, 0)
+	assert.True(t, IsCountNegative(m.IncrWithInterval(sample(-1, 2*time.Hour), 10*time.Second)))
+	assert.Len(t, ch, 0)
+	assert.Equal(t, 3., m.GetTotalSubmittedSeries())
 }

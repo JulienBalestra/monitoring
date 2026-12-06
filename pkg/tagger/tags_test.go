@@ -1,6 +1,7 @@
 package tagger
 
 import (
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -456,5 +457,59 @@ func TestNewTag(t *testing.T) {
 			}
 			assert.Equal(t, tc.exTag, tag)
 		})
+	}
+}
+
+func TestGetUnstableWithDefault(t *testing.T) {
+	tagger := NewTagger()
+	tagger.Update("192.168.1.1", NewTagUnsafe("lease", "laptop"), NewTagUnsafe("mac", "aa-bb-cc-dd-ee-ff"))
+	leaseDefault := NewTagUnsafe("lease", MissingTagValue)
+	deviceDefault := NewTagUnsafe("device", MissingTagValue)
+
+	for name, tc := range map[string]struct {
+		entity   string
+		defaults []*Tag
+		exp      []string
+	}{
+		"missing entity": {
+			entity:   "192.168.1.2",
+			defaults: []*Tag{leaseDefault, deviceDefault},
+			exp:      []string{"device:unknown", "lease:unknown"},
+		},
+		"missing entity without default": {
+			entity: "192.168.1.2",
+			exp:    []string{},
+		},
+		"entity key overrides the default": {
+			entity:   "192.168.1.1",
+			defaults: []*Tag{leaseDefault},
+			exp:      []string{"lease:laptop", "mac:aa-bb-cc-dd-ee-ff"},
+		},
+		"default for a missing key": {
+			entity:   "192.168.1.1",
+			defaults: []*Tag{leaseDefault, deviceDefault},
+			exp:      []string{"device:unknown", "lease:laptop", "mac:aa-bb-cc-dd-ee-ff"},
+		},
+		"last default of a key wins": {
+			entity:   "192.168.1.1",
+			defaults: []*Tag{deviceDefault, NewTagUnsafe("device", "br0")},
+			exp:      []string{"device:br0", "lease:laptop", "mac:aa-bb-cc-dd-ee-ff"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tags := tagger.GetUnstableWithDefault(tc.entity, tc.defaults...)
+			sort.Strings(tags)
+			assert.Equal(t, tc.exp, tags)
+		})
+	}
+}
+
+func BenchmarkGetUnstableWithDefault(b *testing.B) {
+	tagger := NewTagger()
+	tagger.Update("192.168.1.1", NewTagUnsafe("lease", "laptop"), NewTagUnsafe("mac", "aa-bb-cc-dd-ee-ff"), NewTagUnsafe("vendor", "apple"))
+	leaseDefault, deviceDefault := NewTagUnsafe("lease", MissingTagValue), NewTagUnsafe("device", MissingTagValue)
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = tagger.GetUnstableWithDefault("192.168.1.1", leaseDefault, deviceDefault)
 	}
 }

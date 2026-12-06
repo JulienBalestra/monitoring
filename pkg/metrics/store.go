@@ -2,7 +2,6 @@ package metrics
 
 import (
 	"math"
-	"strconv"
 	"sync"
 	"time"
 
@@ -51,11 +50,6 @@ func (st *AggregationStore) GarbageCollect(threshold float64) int {
 			v.Points[i] = p
 			i++
 		}
-		for j := i; j < len(v.Points); j++ {
-			v.Points[j][0] = 0
-			v.Points[j][1] = 0
-			v.Points[j] = nil
-		}
 		if i == 0 {
 			delete(st.store, k)
 			continue
@@ -82,11 +76,14 @@ func (st *AggregationStore) Aggregate(series ...*Series) int {
 	for _, s := range series {
 		h := fnv.NewHash()
 		h = fnv.AddString(h, s.Metric)
+		h = fnv.Add(h, hashSeparator)
 		h = fnv.AddString(h, s.Host)
+		h = fnv.Add(h, hashSeparator)
 		h = fnv.AddString(h, s.Type)
-		h = fnv.AddString(h, strconv.FormatInt(int64(s.Interval), 10))
-
+		h = fnv.Add(h, hashSeparator)
+		h = fnv.Add(h, uint64(int64(s.Interval)))
 		for _, tag := range s.Tags {
+			h = fnv.Add(h, hashSeparator)
 			h = fnv.AddString(h, tag)
 		}
 		existing, ok := st.store[h]

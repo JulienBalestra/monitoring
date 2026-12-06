@@ -16,6 +16,7 @@ import (
 
 	"github.com/JulienBalestra/monitoring/pkg/collector"
 	"github.com/JulienBalestra/monitoring/pkg/metrics"
+	"github.com/JulienBalestra/monitoring/pkg/smallfile"
 )
 
 const (
@@ -40,6 +41,10 @@ Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
 type Collector struct {
 	conf     *collector.Config
 	measures *metrics.Measures
+
+	// deviceMacs caches the mac address of the devices until deviceMacsToUpdate
+	deviceMacs         map[string]string
+	deviceMacsToUpdate time.Time
 }
 
 func NewWireless(conf *collector.Config) collector.Collector {
@@ -84,6 +89,25 @@ func (c *Collector) Name() string {
 	return CollectorName
 }
 
+// deviceMac returns the normalized mac address of device, the address file of sysfs ends with a newline.
+func (c *Collector) deviceMac(sysClassPath, device string) (string, error) {
+	mac, ok := c.deviceMacs[device]
+	if ok {
+		return mac, nil
+	}
+	var buf [64]byte
+	b, err := smallfile.Read(sysClassPath+device+"/address", buf[:])
+	if err != nil {
+		return "", err
+	}
+	if len(b) == 0 {
+		return "", errors.New("empty mac address for device " + device)
+	}
+	mac = macvendor.NormaliseMacAddressBytes(b)
+	c.deviceMacs[device] = mac
+	return mac, nil
+}
+
 func (c *Collector) Collect(_ context.Context) error {
 	wirelessPath, ok := c.conf.Options[optionWirelessFile]
 	if !ok {
@@ -102,9 +126,14 @@ func (c *Collector) Collect(_ context.Context) error {
 		return err
 	}
 	defer file.Close()
+
+	now := time.Now()
+	if c.deviceMacs == nil || now.After(c.deviceMacsToUpdate) {
+		c.deviceMacs = make(map[string]string)
+		c.deviceMacsToUpdate = now.Add(time.Minute * 5)
+	}
 	reader := bufio.NewReader(file)
 	hostTags := c.Tags()
-	now := time.Now()
 	l := 0
 	for {
 		// TODO improve this reader
@@ -122,15 +151,18 @@ func (c *Collector) Collect(_ context.Context) error {
 		fields := bytes.Fields(line)
 		//                                    eth1:
 		//                                        ^
+		if len(fields) < 9 || len(fields[0]) < 2 || fields[0][len(fields[0])-1] != ':' {
+			zap.L().Debug("ignoring wireless line", zap.ByteString("line", line))
+			continue
+		}
 		device, noise, discardRetry := string(fields[0][:len(fields[0])-1]), string(fields[4]), string(fields[8])
 
-		deviceMac, err := os.ReadFile(sysClassPath + device + "/address")
+		deviceMac, err := c.deviceMac(sysClassPath, device)
 		if err != nil {
 			zap.L().Error("failed to parse device", zap.Error(err))
 			continue
 		}
-		deviceMacR := macvendor.NormaliseMacAddressBytes(deviceMac)
-		tags := append(hostTags, "device:"+device, "mac:"+deviceMacR)
+		tags := append(hostTags, "device:"+device, "mac:"+deviceMac)
 
 		noiseV, err := strconv.ParseFloat(noise, 64)
 		if err != nil {

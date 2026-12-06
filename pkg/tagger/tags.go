@@ -156,46 +156,48 @@ func (t *Tagger) GetUnstableWithDefault(entity string, defaultTags ...*Tag) []st
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	tags := make([]string, 0)
-
 	entityTags, ok := t.store[entity]
+	tags := make([]string, 0, len(entityTags)+len(defaultTags))
 	if !ok {
-		for _, t := range defaultTags {
-			tags = append(tags, t.keyValue)
+		for _, d := range defaultTags {
+			tags = append(tags, d.keyValue)
 		}
 		return tags
 	}
-	meetDefault := make(map[tagKey]*Tag)
-	for _, t := range defaultTags {
-		meetDefault[t.key] = t
-	}
-	for tagKey := range entityTags {
-		for _, keyValue := range entityTags[tagKey] {
-			_, ok := meetDefault[tagKey]
-			if ok {
-				delete(meetDefault, tagKey)
-			}
+	for _, values := range entityTags {
+		for _, keyValue := range values {
 			tags = append(tags, keyValue)
 		}
 	}
-	for _, t := range meetDefault {
-		tags = append(tags, t.keyValue)
+	// a linear scan: there are only a few default tags, and a map would allocate on each call
+	for i, d := range defaultTags {
+		if len(entityTags[d.key]) > 0 || hasKey(defaultTags[i+1:], d.key) {
+			// the entity has this key, or a later default tag overrides it
+			continue
+		}
+		tags = append(tags, d.keyValue)
 	}
 	return tags
+}
+
+func hasKey(tags []*Tag, key tagKey) bool {
+	for _, t := range tags {
+		if t.key == key {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *Tagger) GetUnstable(entity string) []string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	tags := make([]string, 0)
-
-	entityTags, ok := t.store[entity]
-	if !ok {
-		return tags
-	}
-	for tagKey := range entityTags {
-		for _, keyValue := range entityTags[tagKey] {
+	entityTags := t.store[entity]
+	// most keys have a single value
+	tags := make([]string, 0, len(entityTags))
+	for _, values := range entityTags {
+		for _, keyValue := range values {
 			tags = append(tags, keyValue)
 		}
 	}
@@ -238,7 +240,7 @@ func (t *Tagger) Print() {
 	t.mu.RLock()
 
 	b := bytes.Buffer{}
-	entities, tagNumber := 0, len(t.store)
+	entities, tagNumber := len(t.store), 0
 	for entity, entityTags := range t.store {
 		tags := make([]string, 0)
 		for _, values := range entityTags {

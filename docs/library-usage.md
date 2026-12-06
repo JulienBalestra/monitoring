@@ -34,7 +34,7 @@ func main() {
     series := []metrics.Series{
         {
             Metric: "custom.metrics",
-            Points: [][]float64{
+            Points: [][2]float64{
                 {float64(time.Now().Unix()), 42},
             },
             Type: metrics.TypeGauge,
@@ -80,7 +80,7 @@ c := datadog.NewClient(&datadog.Config{
     DatadogAPIKey: "api-key",                // Required: Datadog API key
     DatadogAPPKey: "app-key",                // Required for HostTags and UpdateHostTags
     SendInterval:  time.Second * 60,         // Batch send interval, >= 5s; lower values (or 0) become 60s
-    ChanSize:      0,                        // Buffer size for ChanSeries (0 = unbuffered)
+    ChanSize:      1024,                     // Buffer size for ChanSeries (0 = unbuffered); the monitoring binary uses 1024
     ClientMetrics: &datadog.ClientMetrics{}, // Optional: created when nil
 })
 ```
@@ -91,7 +91,7 @@ c := datadog.NewClient(&datadog.Config{
 
 | Method | Description |
 |--------|-------------|
-| `Run(ctx)` | Background loop: reads from `ChanSeries`, aggregates, sends every `SendInterval`. Sends `HostTags` in a goroutine after the first successful flush, then hourly; failures are retried with backoff, and `400`/`401`/`403` stop the updates. Flushes pending series on context cancellation (5s timeout). Run in a goroutine. |
+| `Run(ctx)` | Background loop: reads from `ChanSeries`, aggregates, sends every `SendInterval`. Sends `HostTags` in a goroutine after the first successful flush, then hourly; failures are retried with backoff, and `400`/`401`/`403` stop the updates. Flushes pending series, including the ones buffered in `ChanSeries`, on context cancellation (5s timeout). Run in a goroutine. |
 | `SendSeries(ctx, []Series)` | Synchronous send. Compresses with zlib and POSTs to Datadog API. |
 | `SendLogs(ctx, *bytes.Buffer)` | Send logs to Datadog Logs API. The buffer must already be zlib-compressed (the [log forwarder](#forwarding-logs) does it). |
 | `UpdateHostTags(ctx, []string)` | Replace the host tags of `Host` in Datadog (requires APP key). Plain JSON, no compression. |
@@ -151,7 +151,7 @@ m.Count(&metrics.Sample{
 | `GaugeDeviation` | Value may be stable; skip unchanged values |
 | `Count` | Monotonically increasing counter (computes delta) |
 | `CountWithNegativeReset` | Counter that can reset to zero |
-| `Incr` | Value already is a delta per collection (sent from the second call) |
+| `Incr` / `IncrWithInterval` | Value already is a delta per collection |
 
 ## Using the Tagger
 
@@ -211,6 +211,6 @@ The sink buffers the log lines and sends them in a background goroutine every mi
 - **Channel-based**: Metrics are submitted via `ChanSeries`. Multiple goroutines can write safely; with the default unbuffered channel, each write blocks until `Run()` reads it.
 - **Aggregation**: The `Run()` loop merges series with the same metric name, host, type, interval, and tags before sending. There is one request per `SendInterval`; aggregation keeps its payload small.
 - **Graceful shutdown**: Cancel the context passed to `Run()`. It flushes pending series with a 5-second timeout before returning.
-- **Compression**: Series and logs payloads are zlib-compressed (best compression); host tags are plain JSON.
+- **Compression**: Series and logs payloads are zlib-compressed at the default level: on a typical series payload, it is about 3.5 times cheaper than the best compression, for a payload about 12% bigger (2.5% of the JSON size instead of 2.2%). Host tags are plain JSON.
 - **Send interval**: Must be >= 5 seconds. If set below this, defaults to 60 seconds.
 - **Datadog site**: The endpoints are hard-coded to the US1 site (`datadoghq.com`). TLS certificates are not verified.

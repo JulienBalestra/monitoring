@@ -1,14 +1,20 @@
 package datadog
 
 import (
+	"compress/zlib"
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/JulienBalestra/monitoring/pkg/metrics"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -139,4 +145,118 @@ func TestIsPermanent(t *testing.T) {
 	assert.False(t, isPermanent(&statusError{statusCode: http.StatusNotFound}))
 	assert.False(t, isPermanent(&statusError{statusCode: http.StatusServiceUnavailable}))
 	assert.False(t, isPermanent(context.DeadlineExceeded))
+}
+
+// SendSeries reuses one zlib writer: concurrent sends must still produce valid and distinct payloads.
+func TestSendSeriesConcurrentPayloads(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, encodingDeflate, r.Header.Get(contentEncoding))
+		zr, err := zlib.NewReader(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var p Payload
+		if !assert.NoError(t, json.NewDecoder(zr).Decode(&p)) {
+			return
+		}
+		mu.Lock()
+		for _, s := range p.Series {
+			got = append(got, s.Metric)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	c := NewClient(&Config{Host: "router", DatadogAPIKey: "api-key-0123456789"})
+	c.seriesURL = srv.URL
+	c.httpClient = srv.Client()
+
+	const sends = 8
+	var want []string
+	wg := sync.WaitGroup{}
+	for i := 0; i < sends; i++ {
+		name := "metric." + strconv.Itoa(i)
+		want = append(want, name)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, c.SendSeries(context.Background(), []metrics.Series{{
+				Metric: name,
+				Points: [][2]float64{{float64(time.Now().Unix()), 1}},
+				Type:   metrics.TypeGauge,
+				Host:   "router",
+			}}))
+		}()
+	}
+	wg.Wait()
+	sort.Strings(got)
+	sort.Strings(want)
+	assert.Equal(t, want, got)
+	assert.Equal(t, float64(sends), c.Stats.SentSeries)
+}
+
+// On cancellation, Run sends the series still buffered in ChanSeries.
+func TestRunSendsBufferedSeriesOnCancel(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		zr, err := zlib.NewReader(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var p Payload
+		if !assert.NoError(t, json.NewDecoder(zr).Decode(&p)) {
+			return
+		}
+		mu.Lock()
+		for _, s := range p.Series {
+			got = append(got, s.Metric)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	c := NewClient(&Config{Host: "router", DatadogAPIKey: "api-key-0123456789", ChanSize: 10, SendInterval: time.Hour})
+	c.seriesURL = srv.URL
+	c.httpClient = srv.Client()
+	for _, name := range []string{"metric.a", "metric.b", "metric.c"} {
+		c.ChanSeries <- metrics.Series{
+			Metric: name,
+			Points: [][2]float64{{float64(time.Now().Unix()), 1}},
+			Type:   metrics.TypeGauge,
+			Host:   "router",
+		}
+	}
+	// JSON can't encode them, they must not fail the payload
+	for _, v := range []float64{math.NaN(), math.Inf(1)} {
+		c.ChanSeries <- metrics.Series{
+			Metric: "metric.nan",
+			Points: [][2]float64{{float64(time.Now().Unix()), v}},
+			Type:   metrics.TypeGauge,
+			Host:   "router",
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.Run(ctx)
+
+	mu.Lock()
+	defer mu.Unlock()
+	sort.Strings(got)
+	assert.Equal(t, []string{"metric.a", "metric.b", "metric.c"}, got)
+	assert.Len(t, c.ChanSeries, 0)
+}
+
+func TestFinitePoints(t *testing.T) {
+	s := metrics.Series{Points: [][2]float64{{1, 1}, {2, math.NaN()}, {3, 3}, {math.Inf(-1), 4}, {5, math.Inf(1)}}}
+	assert.True(t, finitePoints(&s))
+	assert.Equal(t, [][2]float64{{1, 1}, {3, 3}}, s.Points)
+
+	s = metrics.Series{Points: [][2]float64{{1, math.NaN()}}}
+	assert.False(t, finitePoints(&s))
+	assert.Len(t, s.Points, 0)
 }

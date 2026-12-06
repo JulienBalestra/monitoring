@@ -21,6 +21,9 @@ const (
 	// the 5MB uncompressed payload limit of the Datadog logs intake
 	defaultMaxBufferSize = 4 << 20
 	sendTimeout          = 45 * time.Second
+
+	// the default level is about 3.5 times cheaper than zlib.BestCompression on JSON, for slightly bigger payloads
+	compressionLevel = zlib.DefaultCompression
 )
 
 // LogsSender sends a zlib compressed buffer of logs to Datadog, *datadog.Client implements it.
@@ -30,14 +33,18 @@ type LogsSender interface {
 
 // Forwarder is a zap.Sink buffering the logs and sending them to Datadog in the background.
 type Forwarder struct {
-	// mu protects buffer and droppedBytes
-	mu           sync.Mutex
-	buffer       *bytes.Buffer
+	// mu protects buffer, spare and droppedBytes
+	mu     sync.Mutex
+	buffer *bytes.Buffer
+	// spare is the buffer of the last sent batch, reused for the next one
+	spare        *bytes.Buffer
 	droppedBytes int
 
 	// sendMu serializes the flushes: Sync waits for an in-flight send, and for the logs it requeues.
 	// Never log with zap while holding it: zap calls Sync while holding its sink lock.
 	sendMu sync.Mutex
+	// zw is reused by the sends, protected by sendMu: a zlib writer allocates about 800KB
+	zw *zlib.Writer
 
 	sender LogsSender
 	ctx    context.Context
@@ -158,41 +165,64 @@ func (f *Forwarder) flush(ctx context.Context) error {
 		f.mu.Unlock()
 		return nil
 	}
-	batch := f.buffer.Bytes()
-	f.buffer = &bytes.Buffer{}
+	batch := f.buffer
+	f.buffer = f.spare
+	f.spare = nil
+	if f.buffer == nil {
+		f.buffer = &bytes.Buffer{}
+	}
 	f.mu.Unlock()
 
-	err := f.send(ctx, batch)
-	if err == nil {
-		return nil
-	}
+	err := f.send(ctx, batch.Bytes())
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(batch)+f.buffer.Len() > f.maxBufferSize {
-		f.droppedBytes += len(batch)
+	if err == nil {
+		f.keepSpare(batch)
+		return nil
+	}
+	if batch.Len()+f.buffer.Len() > f.maxBufferSize {
+		f.droppedBytes += batch.Len()
+		f.keepSpare(batch)
 		return err
 	}
-	requeued := bytes.NewBuffer(make([]byte, 0, len(batch)+f.buffer.Len()))
-	_, _ = requeued.Write(batch)
-	_, _ = requeued.Write(f.buffer.Bytes())
-	f.buffer = requeued
+	// requeue the batch before the newer logs
+	_, _ = batch.Write(f.buffer.Bytes())
+	f.keepSpare(f.buffer)
+	f.buffer = batch
 	return err
 }
 
+// keepSpare keeps b to buffer the next batch, unless it grew past twice the flush threshold during an outage.
+// f.mu must be held.
+func (f *Forwarder) keepSpare(b *bytes.Buffer) {
+	if b.Cap() > 2*f.flushThreshold {
+		return
+	}
+	b.Reset()
+	f.spare = b
+}
+
+// send compresses and sends batch, f.sendMu must be held.
 func (f *Forwarder) send(ctx context.Context, batch []byte) error {
-	var zb bytes.Buffer
-	w, err := zlib.NewWriterLevel(&zb, zlib.BestCompression)
+	// a new buffer for each request: the HTTP transport may still read the body after the response
+	zb := bytes.NewBuffer(make([]byte, 0, len(batch)/4))
+	if f.zw == nil {
+		w, err := zlib.NewWriterLevel(zb, compressionLevel)
+		if err != nil {
+			return err
+		}
+		f.zw = w
+	} else {
+		f.zw.Reset(zb)
+	}
+	_, err := f.zw.Write(batch)
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(batch)
+	err = f.zw.Close()
 	if err != nil {
 		return err
 	}
-	err = w.Close()
-	if err != nil {
-		return err
-	}
-	return f.sender.SendLogs(ctx, &zb)
+	return f.sender.SendLogs(ctx, zb)
 }

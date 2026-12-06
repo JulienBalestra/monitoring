@@ -27,6 +27,9 @@ type Collector struct {
 	measures *metrics.Measures
 
 	tagLease, tagDevice *tagger.Tag
+	wellKnownPorts      [1024]string
+	// submitted holds the aggregations of the last collection
+	submitted map[aggregationKey]struct{}
 }
 
 func NewConntrack(conf *collector.Config) collector.Collector {
@@ -76,29 +79,39 @@ func (c *Collector) Name() string {
 	return CollectorName
 }
 
-func getPortRange(port int) string {
-	if port < 1024 {
+// portRange returns the tag value of a destination port: well-known ports are kept, the others are bucketed.
+func (c *Collector) portRange(port int) string {
+	if port < 0 {
 		return strconv.Itoa(port)
 	}
-	if port < 8191 {
+	if port < len(c.wellKnownPorts) {
+		// cached: strconv.Itoa allocates for each port >= 100
+		s := c.wellKnownPorts[port]
+		if s == "" {
+			s = strconv.Itoa(port)
+			c.wellKnownPorts[port] = s
+		}
+		return s
+	}
+	if port <= 8191 {
 		return "1024-8191"
 	}
-	if port < 49151 {
+	if port < 49152 {
 		return "8191-49151"
 	}
 	return "49152-65535"
 }
 
-type aggregation struct {
-	count                float64
+// aggregationKey holds every tag of a network.conntrack.entries series derived from the records.
+type aggregationKey struct {
 	protocol             string
 	destinationPortRange string
 	sourceIP             string
 	state                string
 }
 
-func (c *Collector) aggregationToSamples(now time.Time, aggr *aggregation) *metrics.Sample {
-	tags := append(c.Tags(),
+func (c *Collector) aggregationToSample(now time.Time, hostTags []string, aggr aggregationKey, count float64) *metrics.Sample {
+	tags := append(hostTags,
 		c.conf.Tagger.GetUnstableWithDefault(aggr.sourceIP,
 			c.tagLease,
 			c.tagDevice,
@@ -111,7 +124,7 @@ func (c *Collector) aggregationToSamples(now time.Time, aggr *aggregation) *metr
 	)
 	return &metrics.Sample{
 		Name:  "network.conntrack.entries",
-		Value: aggr.count,
+		Value: count,
 		Time:  now,
 		Host:  c.conf.Host,
 		Tags:  tags,
@@ -119,58 +132,56 @@ func (c *Collector) aggregationToSamples(now time.Time, aggr *aggregation) *metr
 }
 
 func (c *Collector) Collect(ctx context.Context) error {
-	after := time.After(0)
-
-	aggregations := make(map[string]*aggregation)
+	aggregations := make(map[aggregationKey]float64)
 	ticker := time.NewTicker(c.conf.CollectInterval)
 	defer ticker.Stop()
 	for {
+		c.collect(aggregations)
 		select {
 		case <-ctx.Done():
 			return nil
-
 		case <-ticker.C:
-			now := time.Now()
-			for _, aggr := range aggregations {
-				_ = c.measures.GaugeDeviation(c.aggregationToSamples(now, aggr), c.conf.CollectInterval*2)
-			}
-			c.measures.Purge()
-			aggregations = make(map[string]*aggregation)
-
-		case <-after:
-			conntrackPath, ok := c.conf.Options[optionConntrackFile]
-			if !ok {
-				zap.L().Error("missing option", zap.String("options", optionConntrackFile))
-				continue
-			}
-
-			newRecords, closestDeadline, err := conntrack.GetConntrackRecords(conntrackPath)
-			if err != nil {
-				zap.L().Error("failed to get conntrack records", zap.Error(err))
-				continue
-			}
-			closestDeadlineIn := time.Until(closestDeadline)
-			if closestDeadlineIn < c.conf.CollectInterval {
-				closestDeadlineIn = c.conf.CollectInterval
-			}
-			after = time.After(closestDeadlineIn)
-
-			for _, newRecord := range newRecords {
-				portRange := getPortRange(newRecord.From.Quad.DestinationPort)
-				aKey := newRecord.Protocol + newRecord.From.Quad.Source + portRange
-
-				aggr, ok := aggregations[aKey]
-				if !ok {
-					aggr = &aggregation{
-						protocol:             newRecord.Protocol,
-						destinationPortRange: portRange,
-						sourceIP:             newRecord.From.Quad.Source,
-						state:                newRecord.State,
-					}
-					aggregations[aKey] = aggr
-				}
-				aggr.count++
-			}
 		}
 	}
+}
+
+// collect counts the conntrack records by aggregationKey, and submits the counts.
+func (c *Collector) collect(aggregations map[aggregationKey]float64) {
+	conntrackPath, ok := c.conf.Options[optionConntrackFile]
+	if !ok {
+		zap.L().Error("missing option", zap.String("options", optionConntrackFile))
+		return
+	}
+
+	clear(aggregations)
+	err := conntrack.ForEachRecord(conntrackPath, func(r *conntrack.Record) {
+		aggregations[aggregationKey{
+			protocol:             r.Protocol,
+			destinationPortRange: c.portRange(r.From.Quad.DestinationPort),
+			sourceIP:             r.From.Quad.Source,
+			state:                r.State,
+		}]++
+	})
+	if err != nil {
+		zap.L().Error("failed to get conntrack records", zap.Error(err))
+		return
+	}
+	now := time.Now()
+	hostTags := c.Tags()
+	if c.submitted == nil {
+		c.submitted = make(map[aggregationKey]struct{})
+	}
+	for aggr := range c.submitted {
+		if _, ok := aggregations[aggr]; ok {
+			continue
+		}
+		// no more entries: submit 0 once, otherwise the last count stays the latest value
+		_ = c.measures.GaugeDeviation(c.aggregationToSample(now, hostTags, aggr, 0), c.conf.CollectInterval*2)
+		delete(c.submitted, aggr)
+	}
+	for aggr, count := range aggregations {
+		c.submitted[aggr] = struct{}{}
+		_ = c.measures.GaugeDeviation(c.aggregationToSample(now, hostTags, aggr, count), c.conf.CollectInterval*2)
+	}
+	c.measures.Purge()
 }

@@ -27,6 +27,8 @@ type Collector struct {
 	conf     *collector.Config
 	measures *metrics.Measures
 	replacer *strings.Replacer
+
+	defaultTags []*tagger.Tag
 }
 
 func NewBluetooth(conf *collector.Config) collector.Collector {
@@ -37,6 +39,11 @@ func NewBluetooth(conf *collector.Config) collector.Collector {
 			":", "-",
 			" ", "-",
 		),
+		defaultTags: []*tagger.Tag{
+			tagger.NewTagUnsafe(exported.NameKey, tagger.MissingTagValue),
+			tagger.NewTagUnsafe(exported.AliasKey, tagger.MissingTagValue),
+			tagger.NewTagUnsafe(exported.MacVendorKey, tagger.MissingTagValue),
+		},
 	})
 }
 
@@ -124,14 +131,17 @@ func (c *Collector) Collect(ctx context.Context) error {
 		<-wCtx.Done()
 		cancel()
 	}
-	defer a.Close()
 
+	// the devices seen during the last interval, by vendor
 	seenDevices := make(map[string]map[string]struct{})
+	// the vendors submitted for the previous interval
+	reportedVendors := make(map[string]struct{})
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		default:
+			clear(seenDevices)
 			devices, err := a.GetDevices()
 			if err != nil {
 				zap.L().Error("failed to get devices", zap.Error(err))
@@ -163,11 +173,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 					newTags = append(newTags, tagger.NewTagUnsafe(exported.MacVendorKey, vendor))
 				}
 				c.conf.Tagger.Update(macAddress, newTags...)
-				tags := append(c.conf.Tagger.GetUnstableWithDefault(macAddress,
-					tagger.NewTagUnsafe(exported.NameKey, "unknown"),
-					tagger.NewTagUnsafe(exported.AliasKey, "unknown"),
-					tagger.NewTagUnsafe(exported.MacVendorKey, "unknown"),
-				),
+				tags := append(c.conf.Tagger.GetUnstableWithDefault(macAddress, c.defaultTags...),
 					"mac:"+macAddress,
 
 					"uuids-hash:"+strconv.FormatUint(h, 10),
@@ -218,16 +224,30 @@ func (c *Collector) Collect(ctx context.Context) error {
 				seenDevices[vendor][macAddress] = struct{}{}
 			}
 
+			now, hostTags := time.Now(), c.Tags()
+			for vendor := range reportedVendors {
+				if _, ok := seenDevices[vendor]; ok {
+					continue
+				}
+				// no more device: submit 0 once, otherwise the last count stays the latest value
+				c.measures.GaugeDeviation(&metrics.Sample{
+					Name:  "bluetooth.devices",
+					Value: 0,
+					Time:  now,
+					Host:  c.conf.Host,
+					Tags:  append(hostTags, "vendor:"+vendor),
+				}, c.conf.CollectInterval*6)
+				delete(reportedVendors, vendor)
+			}
 			for vendor := range seenDevices {
+				reportedVendors[vendor] = struct{}{}
 				nb := len(seenDevices[vendor])
 				c.measures.GaugeDeviation(&metrics.Sample{
 					Name:  "bluetooth.devices",
 					Value: float64(nb),
-					Time:  time.Now(),
+					Time:  now,
 					Host:  c.conf.Host,
-					Tags: append(c.Tags(),
-						"vendor:"+vendor,
-					),
+					Tags:  append(hostTags, "vendor:"+vendor),
 				}, c.conf.CollectInterval*6)
 			}
 			wCtx, cancel := context.WithTimeout(ctx, c.conf.CollectInterval)

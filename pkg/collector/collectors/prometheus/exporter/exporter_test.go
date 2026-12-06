@@ -100,3 +100,50 @@ func TestNewDefaultPrometheusExporter(t *testing.T) {
 	assert.Equal(t, DestinationGoMemstatsHeapMetrics, conf.Options[SourceGoMemstatsHeapMetrics])
 	assert.Equal(t, 2, c.wantedMetrics)
 }
+
+func TestCollectMalformedFamilies(t *testing.T) {
+	families := []*dto.MetricFamily{
+		{Name: proto.String("no_counter"), Type: dto.MetricType_COUNTER.Enum(), Metric: []*dto.Metric{{}}},
+		{Name: proto.String("no_counter_value"), Type: dto.MetricType_COUNTER.Enum(), Metric: []*dto.Metric{{Counter: &dto.Counter{}}}},
+		{Name: proto.String("no_gauge_value"), Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Gauge: &dto.Gauge{}}}},
+		{Name: proto.String("no_summary_sum"), Type: dto.MetricType_SUMMARY.Enum(), Metric: []*dto.Metric{{Summary: &dto.Summary{SampleCount: proto.Uint64(1)}}}},
+		{Name: proto.String("no_histogram"), Type: dto.MetricType_HISTOGRAM.Enum(), Metric: []*dto.Metric{{}}},
+		{Name: proto.String("no_type"), Metric: []*dto.Metric{{Label: []*dto.LabelPair{{}}}}},
+		{
+			Name: proto.String("good_gauge"),
+			Type: dto.MetricType_GAUGE.Enum(),
+			Metric: []*dto.Metric{{
+				Label: []*dto.LabelPair{{Name: proto.String("code")}, {Name: proto.String("method"), Value: proto.String("get")}},
+				Gauge: &dto.Gauge{Value: proto.Float64(7)},
+			}},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", appProtobuf+"; proto="+protoMF+"; encoding=delimited")
+		for _, mf := range families {
+			if _, err := pbutil.WriteDelimited(w, mf); err != nil {
+				t.Errorf("failed to write metric family: %v", err)
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	options := map[string]string{OptionURL: srv.URL}
+	for _, mf := range families {
+		options[mf.GetName()] = ""
+	}
+	client := datadog.NewClient(&datadog.Config{ChanSize: 10})
+	c := NewPrometheusExporter(&collector.Config{
+		MetricsClient:   client,
+		Tagger:          tagger.NewTagger(),
+		Host:            "host",
+		CollectInterval: time.Second,
+		Options:         options,
+	})
+	require.NotPanics(t, func() { require.NoError(t, c.Collect(t.Context())) })
+	require.Len(t, client.ChanSeries, 1)
+	s := <-client.ChanSeries
+	assert.Equal(t, "good_gauge", s.Metric)
+	assert.Equal(t, []string{"method:get"}, s.Tags)
+}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/JulienBalestra/monitoring/pkg/collector"
 	"github.com/JulienBalestra/monitoring/pkg/metrics"
+	"github.com/JulienBalestra/monitoring/pkg/smallfile"
 	"go.uber.org/zap"
 )
 
@@ -19,16 +20,19 @@ const (
 )
 
 type statisticFile struct {
-	fileName   string
-	deviceName string
+	path       string
+	metricName string
+	deviceTag  string
 }
 
 type Collector struct {
 	conf     *collector.Config
 	measures *metrics.Measures
 
-	statisticsFiles         map[string]*statisticFile
+	statisticsFiles         []statisticFile
 	statisticsFilesToUpdate time.Time
+	// buf is reused to read the statistics files
+	buf [64]byte
 }
 
 func NewStatistics(conf *collector.Config) collector.Collector {
@@ -80,33 +84,32 @@ func (c *Collector) Collect(_ context.Context) error {
 
 	hostTags := c.Tags()
 	now := time.Now()
-	for metricPath, statistic := range statistics {
-		// TODO use a buffer
-		metric, err := os.ReadFile(metricPath)
+	for _, statistic := range statistics {
+		metric, err := smallfile.Read(statistic.path, c.buf[:])
 		if err != nil {
 			zap.L().Error("failed to read metrics from statistics",
-				zap.String("metricPath", metricPath), zap.Error(err))
+				zap.String("metricPath", statistic.path), zap.Error(err))
 			continue
 		}
 
-		i, err := strconv.ParseFloat(string(metric[:len(metric)-1]), 64)
+		i, err := strconv.ParseFloat(string(metric), 64)
 		if err != nil {
 			zap.L().Error("failed to parse metrics from statistics",
-				zap.String("metricPath", metricPath), zap.Error(err))
+				zap.String("metricPath", statistic.path), zap.Error(err))
 			continue
 		}
 		_ = c.measures.Count(&metrics.Sample{
-			Name:  "network.statistics." + statistic.fileName,
+			Name:  statistic.metricName,
 			Value: i,
 			Host:  c.conf.Host,
 			Time:  now,
-			Tags:  append(hostTags, "device:"+statistic.deviceName),
+			Tags:  append(hostTags, statistic.deviceTag),
 		})
 	}
 	return nil
 }
 
-func (c *Collector) getStatisticsFiles() (map[string]*statisticFile, error) {
+func (c *Collector) getStatisticsFiles() ([]statisticFile, error) {
 	now := time.Now()
 	if now.Before(c.statisticsFilesToUpdate) && c.statisticsFiles != nil {
 		return c.statisticsFiles, nil
@@ -123,7 +126,8 @@ func (c *Collector) getStatisticsFiles() (map[string]*statisticFile, error) {
 		return nil, err
 	}
 
-	statisticsFiles := make(map[string]*statisticFile)
+	// not nil: an empty result is cached too
+	statisticsFiles := make([]statisticFile, 0)
 	for _, device := range devices {
 		deviceName := device.Name()
 		statisticsPath := devicesPath + deviceName + "/statistics/"
@@ -133,12 +137,15 @@ func (c *Collector) getStatisticsFiles() (map[string]*statisticFile, error) {
 				zap.String("device", statisticsPath), zap.Error(err))
 			continue
 		}
+		deviceTag := "device:" + deviceName
 		for _, statistic := range statistics {
 			fileName := statistic.Name()
-			statisticsFiles[statisticsPath+fileName] = &statisticFile{
-				fileName:   fileName,
-				deviceName: deviceName,
-			}
+			// built once per refresh, not on each collection
+			statisticsFiles = append(statisticsFiles, statisticFile{
+				path:       statisticsPath + fileName,
+				metricName: "network.statistics." + fileName,
+				deviceTag:  deviceTag,
+			})
 		}
 	}
 	// cache this for the added duration

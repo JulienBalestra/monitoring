@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -35,7 +36,6 @@ type Collector struct {
 	commaByte   []byte
 	endlineByte []byte
 	spaceByte   []byte
-	semiCoByte  []byte
 
 	wlCommands         []*wlCommand
 	wlCommandsToUpdate time.Time
@@ -86,7 +86,6 @@ func newWL(conf *collector.Config) *Collector {
 		commaByte:       []byte{'"'},
 		endlineByte:     []byte{'\n'},
 		spaceByte:       []byte{' '},
-		semiCoByte:      []byte{':'},
 		defaultLeaseTag: tagger.NewTagUnsafe(exportedTags.LeaseKey, tagger.MissingTagValue),
 	}
 }
@@ -137,24 +136,7 @@ func (c *Collector) getWLCommands(ctx context.Context) ([]*wlCommand, error) {
 		return c.wlCommands, err
 	}
 	defer f.Close()
-	reader := bufio.NewReaderSize(f, 256)
-	var devices []string
-	l := 0
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			break
-		}
-		if l < 2 {
-			l++
-			continue
-		}
-		index := bytes.Index(line[2:], c.semiCoByte)
-		if index == -1 {
-			continue
-		}
-		devices = append(devices, string(line[2:index+2]))
-	}
+	devices := wirelessDevices(f)
 
 	for _, device := range devices {
 		b, err := exec.CommandContext(ctx, wlBinaryFile, "-i", device, "status").CombinedOutput()
@@ -181,6 +163,30 @@ func (c *Collector) getWLCommands(ctx context.Context) ([]*wlCommand, error) {
 	c.wlCommands = wlCommands
 	c.wlCommandsToUpdate = now.Add(time.Minute * 10)
 	return c.wlCommands, nil
+}
+
+// wirelessDevices returns the devices of /proc/net/wireless, the kernel right-aligns their names on 6 characters:
+//
+//	Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
+//	 face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22
+//	  eth1: 0000    5.  -256.  -84.       0      4      0   1413      0        0
+//	 wl0.1: 0000    5.  -256.  -92.       0     15      0    656     14        0
+func wirelessDevices(r io.Reader) []string {
+	var devices []string
+	scanner := bufio.NewScanner(r)
+	for l := 0; scanner.Scan(); l++ {
+		if l < 2 {
+			// headers
+			continue
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
+		index := bytes.IndexByte(line, ':')
+		if index < 1 {
+			continue
+		}
+		devices = append(devices, string(line[:index]))
+	}
+	return devices
 }
 
 func (c *Collector) getMacs(b []byte) []string {
@@ -229,7 +235,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 				)
 				continue
 			}
-			rssi, err := strconv.ParseFloat(string(b[:len(b)-1]), 64)
+			rssi, err := strconv.ParseFloat(string(bytes.TrimSpace(b)), 64)
 			if err != nil {
 				zap.L().Error("failed to parse rssi", zap.Error(err),
 					zap.String("device", command.device),

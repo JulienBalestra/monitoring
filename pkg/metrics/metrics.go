@@ -15,6 +15,10 @@ const (
 	TypeGauge = "gauge"
 
 	DefaultMeasureMaxAgeSample = time.Hour * 12
+
+	// hashSeparator separates the hashed fields: "ab"+"c" and "a"+"bc" don't collide.
+	// The 0xff byte never appears in UTF-8 strings.
+	hashSeparator = 0xff
 )
 
 var (
@@ -23,12 +27,13 @@ var (
 )
 
 type Series struct {
-	Metric   string      `json:"metric"`
-	Points   [][]float64 `json:"points"`
-	Type     string      `json:"type,omitempty"`
-	Interval float64     `json:"interval,omitempty"`
-	Host     string      `json:"host"`
-	Tags     []string    `json:"tags,omitempty"`
+	Metric string `json:"metric"`
+	// Points are [timestamp, value] pairs
+	Points   [][2]float64 `json:"points"`
+	Type     string       `json:"type,omitempty"`
+	Interval float64      `json:"interval,omitempty"`
+	Host     string       `json:"host"`
+	Tags     []string     `json:"tags,omitempty"`
 }
 
 type Sample struct {
@@ -40,9 +45,16 @@ type Sample struct {
 	Tags []string
 }
 
+// point is what Measures keeps of a Sample between two collections.
+// Keeping the whole Sample would retain its name, host and tags for as long as the series lives.
+type point struct {
+	value float64
+	time  time.Time
+}
+
 type Measures struct {
-	counter   map[uint64]*Sample
-	deviation map[uint64]*Sample
+	counter   map[uint64]point
+	deviation map[uint64]point
 	ch        chan Series
 
 	purge           time.Time
@@ -50,30 +62,43 @@ type Measures struct {
 	submittedSeries float64
 }
 
+// Count returns the count series between s and newMetric, the next sample of the same series.
 func (s *Sample) Count(newMetric *Sample) (*Series, error) {
-	interval := newMetric.Time.Sub(s.Time).Seconds()
-	if interval <= 0 {
-		return nil, fmt.Errorf("invalid interval for %q <-> %q : %.2f", s, newMetric, interval)
+	series, err := countSeries(s.Value, s.Time, newMetric)
+	if err != nil {
+		return nil, err
 	}
-	metricsValue := newMetric.Value - s.Value
+	return &series, nil
+}
+
+func countSeries(prevValue float64, prevTime time.Time, newSample *Sample) (Series, error) {
+	interval := newSample.Time.Sub(prevTime).Seconds()
+	if interval <= 0 {
+		return Series{}, fmt.Errorf("invalid interval for %q since %s: %.2f", newSample, prevTime.Format(time.RFC3339), interval)
+	}
+	metricsValue := newSample.Value - prevValue
 	if metricsValue == 0 {
-		return nil, errCountZero
+		return Series{}, errCountZero
 	}
 	// the counter might has been reset
 	if metricsValue < 0 {
-		return nil, errCountNegative
+		return Series{}, errCountNegative
 	}
-	return &Series{
-		Metric: newMetric.Name,
-		Points: [][]float64{
-			{float64(newMetric.Time.Unix()), metricsValue},
+	return newCountSeries(newSample, metricsValue, interval), nil
+}
+
+func newCountSeries(newSample *Sample, value, interval float64) Series {
+	return Series{
+		Metric: newSample.Name,
+		Points: [][2]float64{
+			{float64(newSample.Time.Unix()), value},
 		},
 		Type: TypeCount,
 		// Datadog resolution is at the second
 		Interval: math.Round(interval),
-		Host:     newMetric.Host,
-		Tags:     newMetric.Tags,
-	}, nil
+		Host:     newSample.Host,
+		Tags:     newSample.Tags,
+	}
 }
 
 func (s *Sample) String() string {
@@ -83,10 +108,12 @@ func (s *Sample) String() string {
 func (s *Sample) Hash() uint64 {
 	h := fnv.NewHash()
 	h = fnv.AddString(h, s.Name)
+	h = fnv.Add(h, hashSeparator)
 	h = fnv.AddString(h, s.Host)
 	// sort in-place for performance: avoids allocation, subsequent calls are O(n)
 	sort.Strings(s.Tags)
 	for _, tag := range s.Tags {
+		h = fnv.Add(h, hashSeparator)
 		h = fnv.AddString(h, tag)
 	}
 	return h
@@ -98,8 +125,8 @@ func NewMeasures(ch chan Series) *Measures {
 
 func NewMeasuresWithMaxAge(ch chan Series, maxAge time.Duration) *Measures {
 	return &Measures{
-		counter:   make(map[uint64]*Sample),
-		deviation: make(map[uint64]*Sample),
+		counter:   make(map[uint64]point),
+		deviation: make(map[uint64]point),
 		ch:        ch,
 		purge:     time.Now(),
 		maxAge:    maxAge,
@@ -116,14 +143,14 @@ func (m *Measures) Purge() (float64, float64) {
 	if time.Since(m.purge) < m.maxAge {
 		return counts, deviations
 	}
-	for key, sample := range m.counter {
-		if time.Since(sample.Time) > m.maxAge {
+	for key, p := range m.counter {
+		if time.Since(p.time) > m.maxAge {
 			delete(m.counter, key)
 			counts++
 		}
 	}
-	for key, sample := range m.deviation {
-		if time.Since(sample.Time) > m.maxAge {
+	for key, p := range m.deviation {
+		if time.Since(p.time) > m.maxAge {
 			delete(m.deviation, key)
 			deviations++
 		}
@@ -138,54 +165,69 @@ func (m *Measures) Delete(sample *Sample) {
 	delete(m.counter, h)
 }
 
-func (m *Measures) Gauge(newSample *Sample) {
+func (m *Measures) submit(s Series) {
 	m.submittedSeries++
-	m.ch <- Series{
+	m.ch <- s
+}
+
+func (m *Measures) Gauge(newSample *Sample) {
+	m.submit(Series{
 		Metric: newSample.Name,
-		Points: [][]float64{
+		Points: [][2]float64{
 			{float64(newSample.Time.Unix()), newSample.Value},
 		},
 		Type: TypeGauge,
 		Host: newSample.Host,
 		Tags: newSample.Tags,
-	}
+	})
 }
 
 func (m *Measures) GaugeDeviation(newSample *Sample, maxAge time.Duration) bool {
 	h := newSample.Hash()
-	oldSample, ok := m.deviation[h]
-	if ok && newSample.Value == oldSample.Value && time.Since(oldSample.Time) < maxAge {
+	old, ok := m.deviation[h]
+	if ok && newSample.Value == old.value && time.Since(old.time) < maxAge {
 		return false
 	}
-	m.deviation[h] = newSample
+	m.deviation[h] = point{value: newSample.Value, time: newSample.Time}
 	m.Gauge(newSample)
 	return true
 }
 
+// Incr submits the value of newSample as a count: the value is an increment, not a running total like with Count.
+// The interval of the count is the time since the previous increment of the series, the first one has no interval.
+// A zero value sends nothing, a negative value returns an error.
 func (m *Measures) Incr(newSample *Sample) error {
 	h := newSample.Hash()
-	oldSample, ok := m.counter[h]
-	if !ok {
-		m.counter[h] = newSample
-		return nil
-	}
-	s, err := oldSample.Count(&Sample{
-		Name:  newSample.Name,
-		Value: newSample.Value + oldSample.Value,
-		Time:  newSample.Time,
-		Host:  newSample.Host,
-		Tags:  newSample.Tags, // keep the same underlying array
-	})
-	if err != nil {
-		if err != errCountZero {
-			return err
+	interval := 0.
+	old, ok := m.counter[h]
+	if ok {
+		interval = newSample.Time.Sub(old.time).Seconds()
+		if interval <= 0 {
+			return fmt.Errorf("invalid interval for %q since %s: %.2f", newSample, old.time.Format(time.RFC3339), interval)
 		}
-		m.counter[h] = newSample
+	}
+	if newSample.Value < 0 {
+		return errCountNegative
+	}
+	m.counter[h] = point{value: newSample.Value, time: newSample.Time}
+	if newSample.Value == 0 {
 		return nil
 	}
-	m.counter[h] = newSample
-	m.submittedSeries++
-	m.ch <- *s
+	m.submit(newCountSeries(newSample, newSample.Value, interval))
+	return nil
+}
+
+// IncrWithInterval submits the value of newSample as a count over interval, the window the value was counted in,
+// like the queries logged during a collection. Unlike Incr, it keeps no state for the series.
+// A zero value sends nothing, a negative value returns an error.
+func (m *Measures) IncrWithInterval(newSample *Sample, interval time.Duration) error {
+	if newSample.Value < 0 {
+		return errCountNegative
+	}
+	if newSample.Value == 0 {
+		return nil
+	}
+	m.submit(newCountSeries(newSample, newSample.Value, interval.Seconds()))
 	return nil
 }
 
@@ -199,30 +241,23 @@ func (m *Measures) CountWithNegativeReset(newSample *Sample) error {
 
 func (m *Measures) count(newSample *Sample, resetNegative bool) error {
 	h := newSample.Hash()
-	oldSample, ok := m.counter[h]
+	newPoint := point{value: newSample.Value, time: newSample.Time}
+	old, ok := m.counter[h]
 	if !ok {
-		m.counter[h] = newSample
+		m.counter[h] = newPoint
 		return nil
 	}
-	s, err := oldSample.Count(newSample)
+	s, err := countSeries(old.value, old.time, newSample)
 	if err == nil {
-		m.counter[h] = newSample
-		m.ch <- *s
-		m.submittedSeries++
+		m.counter[h] = newPoint
+		m.submit(s)
 		return nil
 	}
-	if IsCountZero(err) {
-		m.counter[h] = newSample
+	if IsCountZero(err) || (resetNegative && IsCountNegative(err)) {
+		m.counter[h] = newPoint
 		return nil
 	}
-	if !resetNegative {
-		return err
-	}
-	if !IsCountNegative(err) {
-		return err
-	}
-	m.counter[h] = newSample
-	return nil
+	return err
 }
 
 func IsCountZero(err error) bool {

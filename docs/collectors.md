@@ -154,7 +154,7 @@ Enriches the tagger with IP and MAC entity tags for use by other collectors.
 
 **Dynamic Tags**: `protocol`, `dport` (destination port range), `ip` (source), `state`, plus the source IP's tagger tags (`lease` and `device`, defaulting to `unknown`; `mac` and `vendor` when known).
 
-Entries are aggregated by protocol, source IP and destination port range. For TCP, `state` is the kernel's state (e.g. `ESTABLISHED`, `TIME_WAIT`, `SYN_SENT`). UDP, ICMP and `unknown` (the kernel's name for other protocols) report `UNREPLIED` or `REPLIED`. The aggregation key doesn't include the state, so `state` comes from the first entry of each aggregate.
+The table is read every collect interval, and entries are counted by protocol, source IP, destination port range and state. For TCP, `state` is the kernel's state (e.g. `ESTABLISHED`, `TIME_WAIT`, `SYN_SENT`). UDP, ICMP and `unknown` (the kernel's name for other protocols) report `UNREPLIED` or `REPLIED`. Destination ports below 1024 are kept as is, the others are bucketed: `1024-8191`, `8191-49151` (from 8192) and `49152-65535`. When the entries of a series are gone, its count is submitted as 0 once.
 
 ---
 
@@ -284,11 +284,11 @@ Sends DNS CHAOS TXT queries (`hits.bind`, `misses.bind`, `evictions.bind`, `inse
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `dnsmasq.dns.query` | count (Incr) | DNS query count |
+| `dnsmasq.dns.query` | count (IncrWithInterval) | DNS queries logged during the collect interval |
 
-**Dynamic Tags**: `domain` (last two labels only: `api.datadoghq.com` becomes `datadoghq.com`), `type`, plus the client IP's tagger tags (`lease`, defaulting to `unknown`; `mac`, `vendor` and `device` when known). There is no `ip` tag.
+**Dynamic Tags**: `domain` (last two labels only: `api.datadoghq.com` becomes `datadoghq.com`), `type`, plus the client IP's tagger tags (`lease`, defaulting to `unknown`; `mac`, `vendor` and `device` when known). There is no `ip` tag: the queries of client IPs with the same tags, like IPs without lease, are summed in one series.
 
-Tails the dnsmasq log file and parses query lines. The `*.bind` queries sent by `dnsmasq-queries` are ignored.
+Tails the dnsmasq log file and parses query lines, from the end of the file at start. When the file is reopened after an error, tailing resumes where it stopped; after a truncation or a rotation, it starts at the beginning of the new file. The `*.bind` queries sent by `dnsmasq-queries` are ignored.
 
 ---
 
@@ -473,7 +473,7 @@ Wraps the HTTP collector to monitor a Freebox router.
 | Metric | Type | Description |
 |--------|------|-------------|
 | `bluetooth.rssi.dbm` | gauge | Bluetooth RSSI, per device |
-| `bluetooth.devices` | gauge | Distinct MACs seen per vendor since start (`vendor` tag); devices without a known vendor aren't counted |
+| `bluetooth.devices` | gauge | Distinct MACs seen per vendor during the last collect interval (`vendor` tag), 0 once when a vendor is no longer seen; devices without a known vendor aren't counted |
 
 **Dynamic Tags** (`bluetooth.rssi.dbm`): `mac`, `name`, `alias`, `vendor` (`unknown` by default), `address-type`, `uuids-hash`, `connected`, `trusted`, `blocked`, `paired`.
 

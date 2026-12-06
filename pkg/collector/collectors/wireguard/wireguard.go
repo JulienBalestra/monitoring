@@ -46,6 +46,9 @@ func withSHA(peer *wgtypes.Peer) *peerWithSHA {
 type Collector struct {
 	conf     *collector.Config
 	measures *metrics.Measures
+
+	// wgc is kept between the collections: creating it opens a netlink socket and resolves the generic netlink family
+	wgc *wgctrl.Client
 }
 
 func NewWireguard(conf *collector.Config) collector.Collector {
@@ -132,15 +135,22 @@ func (c *Collector) setStatus(now time.Time, tags []string, isActive bool) {
 }
 
 func (c *Collector) Collect(_ context.Context) error {
-	wgc, err := wgctrl.New()
-	if err != nil {
-		return err
+	if c.wgc == nil {
+		wgc, err := wgctrl.New()
+		if err != nil {
+			return err
+		}
+		c.wgc = wgc
 	}
-	defer wgc.Close()
-
-	devices, err := wgc.Devices()
-	if err != nil {
-		return err
+	devices, err := c.wgc.Devices()
+	if err != nil || len(devices) == 0 {
+		// the next collection creates a new client: this one might be broken, or created before the kernel
+		// module was loaded, then the client never uses the kernel implementation
+		_ = c.wgc.Close()
+		c.wgc = nil
+		if err != nil {
+			return err
+		}
 	}
 
 	now := time.Now()

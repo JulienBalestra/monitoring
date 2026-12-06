@@ -31,7 +31,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]*Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts1,
 							2,
@@ -45,7 +45,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts1,
 							2,
@@ -61,7 +61,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]*Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts1,
 							2,
@@ -73,7 +73,7 @@ func TestNewAggregateStore(t *testing.T) {
 				},
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts2,
 							5,
@@ -87,7 +87,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts1,
 							2,
@@ -107,7 +107,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]*Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts1,
 							2,
@@ -119,7 +119,7 @@ func TestNewAggregateStore(t *testing.T) {
 				},
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts2,
 							5,
@@ -133,7 +133,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts1,
 							2,
@@ -145,7 +145,7 @@ func TestNewAggregateStore(t *testing.T) {
 				},
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts2,
 							5,
@@ -161,7 +161,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]*Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts1,
 							2,
@@ -183,7 +183,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							ts1,
 							2,
@@ -203,7 +203,7 @@ func TestNewAggregateStore(t *testing.T) {
 			[]*Series{
 				{
 					Metric: metricName,
-					Points: [][]float64{
+					Points: [][2]float64{
 						{
 							old,
 							6,

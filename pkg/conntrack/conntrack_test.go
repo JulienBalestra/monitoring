@@ -2,6 +2,7 @@ package conntrack
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -247,4 +248,74 @@ func TestGetConntrackRecords2(t *testing.T) {
 	r, _, err := GetConntrackRecords("fixtures/conntrack.txt")
 	require.NoError(t, err)
 	require.Len(t, r, 153)
+}
+
+func TestParseRecordDeadline(t *testing.T) {
+	for line, ttl := range map[string]time.Duration{
+		"tcp      6 120 SYN_SENT src=192.168.1.114 dst=54.87.184.7 sport=50691 dport=443 packets=1 bytes=48 [UNREPLIED] src=54.87.184.7 dst=78.194.244.189 sport=443 dport=50691 packets=0 bytes=0 mark=0 use=2": 120 * time.Second,
+		"udp      17 15 src=127.0.0.1 dst=127.0.0.1 sport=51251 dport=53 packets=1 bytes=60 src=127.0.0.1 dst=127.0.0.1 sport=53 dport=51251 packets=1 bytes=74 mark=0 use=2":                                    15 * time.Second,
+		"icmp     1 2 src=192.168.1.1 dst=192.168.1.123 type=8 code=0 id=35924 packets=1 bytes=48 [UNREPLIED] src=192.168.1.123 dst=192.168.1.1 type=0 code=0 id=35924 packets=0 bytes=0 mark=0 use=2":           2 * time.Second,
+	} {
+		before := time.Now()
+		r, err := parseRecordFromLine([]byte(line))
+		require.NoError(t, err)
+		// the ttl is the third column, the second is the protocol number
+		assert.WithinDuration(t, before.Add(ttl), r.Deadline, time.Second, line)
+	}
+}
+
+func TestParseRecordTruncatedLines(t *testing.T) {
+	for _, line := range []string{
+		"",
+		"tcp",
+		"tcp      6",
+		"tcp      6 120",
+		"tcp      6 120 ESTABLISHED",
+		"tcp      6 120 ESTABLISHED src=192.168.1.123 dst=64.233.167.188 sport=51874 dport=5228",
+		"tcp      6 120 ESTABLISHED src=192.168.1.123 dst=64.233.167.188 sport=51874 dport=5228 packets=33 bytes=2835",
+		"tcp      6 120 ESTABLISHED src=192.168.1.123 dst=64.233.167.188 sport=51874 dport=5228 packets=33 bytes=2835 src=64.233.167.188 dst=78.194.244.189 sport=5228 dport=51874",
+		"tcp      6 120 SYN_SENT src=192.168.1.114 dst=54.87.184.7 sport=50691 dport=443 packets=1 bytes=48 [UNREPLIED] src=54.87.184.7",
+		"udp      17 15 src=127.0.0.1",
+		"udp      17 15 src=127.0.0.1 dst=127.0.0.1 sport=51251 dport=53 packets=1 bytes=60",
+		"udp      17 15 src=127.0.0.1 dst=127.0.0.1 sport=51251 dport=53 packets=1 bytes=60 src=127.0.0.1 dst=127.0.0.1 sport=53 dport=51251",
+		"icmp     1 2 src=",
+		"icmp     1 2 src=192.168.1.1 dst=192.168.1.123 type=8 code=0 id=35924 packets=1 bytes=48",
+		"icmp     1 2 src=192.168.1.1 dst=192.168.1.123 type=8 code=0 id=35924 packets=1 bytes=48 [UNREPLIED] src=192.168.1.123",
+		"icmp     1 2 src=192.168.1.1 dst=192.168.1.123 type=8 code=0 id=35924 packets=1 bytes=48 src=192.168.1.123 dst=192.168.1.1 type=0",
+		"unknown  2 232 src=192.168.3.1",
+		"unknown  2 232 src=192.168.3.1 dst=224.0.0.251 packets=7 bytes=224 [UNREPLIED] src=224.0.0.251",
+		"unknown  2 232 src=192.168.3.1 dst=224.0.0.251 packets=7 bytes=224 src=224.0.0.251 dst=192.168.3.1",
+		"sctp     132 10 CLOSED src=10.0.0.1",
+	} {
+		t.Run(line, func(t *testing.T) {
+			r, err := parseRecordFromLine([]byte(line))
+			assert.Error(t, err)
+			assert.Nil(t, r)
+		})
+	}
+}
+
+func TestForEachRecordReusesTheRecord(t *testing.T) {
+	records, _, err := GetConntrackRecords("fixtures/conntrack.txt")
+	require.NoError(t, err)
+
+	seen := 0
+	var previous *Record
+	err = ForEachRecord("fixtures/conntrack.txt", func(r *Record) {
+		if previous != nil {
+			assert.Same(t, previous, r)
+		}
+		previous = r
+		expected, ok := records[r.Hash()]
+		if assert.True(t, ok) {
+			assert.Equal(t, *expected.From.Quad, *r.From.Quad)
+			assert.Equal(t, *expected.To.Quad, *r.To.Quad)
+			assert.Equal(t, expected.To.Bytes, r.To.Bytes)
+			assert.Equal(t, expected.State, r.State)
+		}
+		seen++
+	})
+	require.NoError(t, err)
+	assert.Equal(t, len(records), seen)
+	assert.Error(t, ForEachRecord("fixtures/missing.txt", func(*Record) {}))
 }
