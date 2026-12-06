@@ -3,7 +3,7 @@ package statistics
 import (
 	"context"
 	"errors"
-	"io/ioutil"
+	"os"
 	"strconv"
 	"time"
 
@@ -82,14 +82,14 @@ func (c *Collector) Collect(_ context.Context) error {
 	now := time.Now()
 	for metricPath, statistic := range statistics {
 		// TODO use a buffer
-		metric, err := ioutil.ReadFile(metricPath)
+		metric, err := os.ReadFile(metricPath)
 		if err != nil {
 			zap.L().Error("failed to read metrics from statistics",
 				zap.String("metricPath", metricPath), zap.Error(err))
 			continue
 		}
 
-		i, err := strconv.ParseFloat(string(metric[:len(metric)-1]), 10)
+		i, err := strconv.ParseFloat(string(metric[:len(metric)-1]), 64)
 		if err != nil {
 			zap.L().Error("failed to parse metrics from statistics",
 				zap.String("metricPath", metricPath), zap.Error(err))
@@ -118,7 +118,7 @@ func (c *Collector) getStatisticsFiles() (map[string]*statisticFile, error) {
 		return nil, errors.New("missing option " + optionSysClassPath)
 	}
 
-	devices, err := ioutil.ReadDir(devicesPath)
+	devices, err := os.ReadDir(devicesPath)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +127,7 @@ func (c *Collector) getStatisticsFiles() (map[string]*statisticFile, error) {
 	for _, device := range devices {
 		deviceName := device.Name()
 		statisticsPath := devicesPath + deviceName + "/statistics/"
-		statistics, err := ioutil.ReadDir(statisticsPath)
+		statistics, err := os.ReadDir(statisticsPath)
 		if err != nil {
 			zap.L().Error("failed to read statistics for device",
 				zap.String("device", statisticsPath), zap.Error(err))

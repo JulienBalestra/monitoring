@@ -3,7 +3,7 @@ package raspberrypi
 import (
 	"context"
 	"errors"
-	"io/ioutil"
+	"os"
 	"strconv"
 	"time"
 
@@ -77,12 +77,12 @@ func (c *Collector) Collect(_ context.Context) error {
 
 	// example content:
 	// 37552
-	temp, err := ioutil.ReadFile(tempFile)
+	temp, err := os.ReadFile(tempFile)
 	if err != nil {
 		return err
 	}
 
-	t, err := strconv.ParseFloat(string(temp[:len(temp)-1]), 10)
+	t, err := strconv.ParseFloat(string(temp[:len(temp)-1]), 64)
 	if err != nil {
 		return err
 	}

@@ -229,7 +229,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 				)
 				continue
 			}
-			rssi, err := strconv.ParseFloat(string(b[:len(b)-1]), 10)
+			rssi, err := strconv.ParseFloat(string(b[:len(b)-1]), 64)
 			if err != nil {
 				zap.L().Error("failed to parse rssi", zap.Error(err),
 					zap.String("device", command.device),

@@ -27,7 +27,7 @@ fmt:
 	@go fmt ./...
 
 lint:
-	golint -set_exit_status $(go list ./...)
+	staticcheck ./...
 
 import:
 	goimports -w pkg/ main/ cmd/
