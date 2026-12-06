@@ -2,7 +2,7 @@ package dnslogs
 
 import (
 	"bytes"
-	"io/ioutil"
+	"os"
 	"testing"
 	"time"
 
@@ -14,7 +14,7 @@ import (
 )
 
 func TestLogCollect(t *testing.T) {
-	b, err := ioutil.ReadFile("fixtures/dnsmasq.log")
+	b, err := os.ReadFile("fixtures/dnsmasq.log")
 	require.NoError(t, err)
 	queries := make(map[string]*dnsQuery)
 

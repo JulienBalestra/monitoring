@@ -109,11 +109,11 @@ func getTraffic(packets, bytes []byte) (float64, float64, error) {
 	if len(packets) <= 8 || len(bytes) <= 6 {
 		return 0, 0, errors.New("invalid conntrack traffic fields")
 	}
-	packetsCount, err := strconv.ParseFloat(string(packets[8:]), 10)
+	packetsCount, err := strconv.ParseFloat(string(packets[8:]), 64)
 	if err != nil {
 		return 0, 0, err
 	}
-	bytesCount, err := strconv.ParseFloat(string(bytes[6:]), 10)
+	bytesCount, err := strconv.ParseFloat(string(bytes[6:]), 64)
 	if err != nil {
 		return 0, 0, err
 	}

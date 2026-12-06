@@ -26,8 +26,6 @@ type Collector struct {
 	conf     *collector.Config
 	measures *metrics.Measures
 
-	conntrackPath string
-
 	tagLease, tagDevice *tagger.Tag
 }
 
@@ -151,7 +149,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 				zap.L().Error("failed to get conntrack records", zap.Error(err))
 				continue
 			}
-			closestDeadlineIn := closestDeadline.Sub(time.Now())
+			closestDeadlineIn := time.Until(closestDeadline)
 			if closestDeadlineIn < c.conf.CollectInterval {
 				closestDeadlineIn = c.conf.CollectInterval
 			}

@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"io/ioutil"
 	"os"
 	"sort"
 	"time"
@@ -90,7 +89,7 @@ type Collector struct {
 }
 
 func ParseConfigFile(f string) (*ConfigFile, error) {
-	b, err := ioutil.ReadFile(f)
+	b, err := os.ReadFile(f)
 	if err != nil {
 		return nil, err
 	}

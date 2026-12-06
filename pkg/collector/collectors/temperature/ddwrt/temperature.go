@@ -3,7 +3,7 @@ package ddwrt
 import (
 	"context"
 	"errors"
-	"io/ioutil"
+	"os"
 	"strconv"
 	"time"
 
@@ -76,12 +76,12 @@ func (c *Collector) Collect(_ context.Context) error {
 	divideBy := 10.
 	// example content:
 	// 669
-	temp, err := ioutil.ReadFile(tempFile)
+	temp, err := os.ReadFile(tempFile)
 	if err != nil {
 		return err
 	}
 
-	t, err := strconv.ParseFloat(string(temp[:len(temp)-1]), 10)
+	t, err := strconv.ParseFloat(string(temp[:len(temp)-1]), 64)
 	if err != nil {
 		return err
 	}

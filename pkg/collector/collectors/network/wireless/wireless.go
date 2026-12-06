@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"io/ioutil"
 	"os"
 	"strconv"
 	"time"
@@ -125,7 +124,7 @@ func (c *Collector) Collect(_ context.Context) error {
 		//                                        ^
 		device, noise, discardRetry := string(fields[0][:len(fields[0])-1]), string(fields[4]), string(fields[8])
 
-		deviceMac, err := ioutil.ReadFile(sysClassPath + device + "/address")
+		deviceMac, err := os.ReadFile(sysClassPath + device + "/address")
 		if err != nil {
 			zap.L().Error("failed to parse device", zap.Error(err))
 			continue
@@ -133,7 +132,7 @@ func (c *Collector) Collect(_ context.Context) error {
 		deviceMacR := macvendor.NormaliseMacAddressBytes(deviceMac)
 		tags := append(hostTags, "device:"+device, "mac:"+deviceMacR)
 
-		noiseV, err := strconv.ParseFloat(noise, 10)
+		noiseV, err := strconv.ParseFloat(noise, 64)
 		if err != nil {
 			zap.L().Error("failed to parse noise", zap.Error(err))
 			continue
@@ -146,7 +145,7 @@ func (c *Collector) Collect(_ context.Context) error {
 			Tags:  tags,
 		}, c.conf.CollectInterval*60)
 
-		discardRetryV, err := strconv.ParseFloat(discardRetry, 10)
+		discardRetryV, err := strconv.ParseFloat(discardRetry, 64)
 		if err != nil {
 			zap.L().Error("failed to parse discard/retry", zap.Error(err))
 			continue

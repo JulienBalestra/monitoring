@@ -3,7 +3,7 @@ package arp
 import (
 	"context"
 	"errors"
-	"io/ioutil"
+	"os"
 	"strings"
 	"time"
 
@@ -89,7 +89,7 @@ func (c *Collector) Collect(_ context.Context) error {
 		return errors.New("missing option " + optionARPFile)
 	}
 
-	b, err := ioutil.ReadFile(arpFile)
+	b, err := os.ReadFile(arpFile)
 	if err != nil {
 		return err
 	}

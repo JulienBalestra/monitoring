@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io/ioutil"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -92,7 +92,7 @@ func (c *Collector) Collect(_ context.Context) error {
 		zap.L().Error("missing option", zap.String("options", optionDNSMasqLeaseFile))
 		return errors.New("missing option " + optionDNSMasqLeaseFile)
 	}
-	b, err := ioutil.ReadFile(dnsmasqFile)
+	b, err := os.ReadFile(dnsmasqFile)
 	if err != nil {
 		return err
 	}
@@ -125,7 +125,7 @@ func (c *Collector) Collect(_ context.Context) error {
 		}
 
 		lease, macAddress, ipAddress, leaseName := string(raw[0]), string(raw[1]), string(raw[2]), string(raw[3])
-		leaseStarted, err := strconv.ParseFloat(lease, 10)
+		leaseStarted, err := strconv.ParseFloat(lease, 64)
 		if err != nil {
 			zap.L().Error("failed to parse dnsmasq line",
 				zap.Error(err),

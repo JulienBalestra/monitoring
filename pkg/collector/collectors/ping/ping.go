@@ -143,7 +143,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 	if i == -1 {
 		return errors.New("failed to parse ping output")
 	}
-	f, err := strconv.ParseFloat(string(b[:i]), 10)
+	f, err := strconv.ParseFloat(string(b[:i]), 64)
 	if err != nil {
 		return err
 	}

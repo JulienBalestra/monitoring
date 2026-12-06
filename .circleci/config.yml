@@ -7,7 +7,7 @@ executors:
       # docker build --platform linux/amd64 ${GOPATH}/src/github.com/JulienBalestra/monitoring/.circleci/ -t julienbalestra/monitoring:${TS}
       # docker push julienbalestra/monitoring:${TS}
       # --platform linux/amd64 is required when building on Apple Silicon: CircleCI runs amd64.
-    - image: julienbalestra/monitoring:1796577783
+    - image: julienbalestra/monitoring:1796578910
 
 jobs:
   fmt:

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"sync"
 	"time"
@@ -150,10 +149,10 @@ func (c *Client) UpdateHostTags(ctx context.Context, tags []string) error {
 		// From https://golang.org/pkg/net/http/#Response:
 		// The default HTTP client's Transport may not reuse HTTP/1.x "keep-alive"
 		// TCP connections if the Body is not read to completion and closed.
-		_, _ = io.Copy(ioutil.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.Body.Close()
 	}
-	bodyBytes, err := ioutil.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
@@ -308,10 +307,10 @@ func (c *Client) SendSeries(ctx context.Context, series []metrics.Series) error 
 		// From https://golang.org/pkg/net/http/#Response:
 		// The default HTTP client's Transport may not reuse HTTP/1.x "keep-alive"
 		// TCP connections if the Body is not read to completion and closed.
-		_, _ = io.Copy(ioutil.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.Body.Close()
 	}
-	bodyBytes, err := ioutil.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
@@ -353,14 +352,14 @@ func (c *Client) SendLogs(ctx context.Context, buffer *bytes.Buffer) error {
 		// From https://golang.org/pkg/net/http/#Response:
 		// The default HTTP client's Transport may not reuse HTTP/1.x "keep-alive"
 		// TCP connections if the Body is not read to completion and closed.
-		_, _ = io.Copy(ioutil.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 		return resp.Body.Close()
 	}
 	c.Stats.Lock()
 	c.Stats.SentLogsErrors++
 	c.Stats.Unlock()
 
-	bodyBytes, err := ioutil.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}

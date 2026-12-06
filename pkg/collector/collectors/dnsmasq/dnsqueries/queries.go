@@ -174,5 +174,5 @@ func (c *Collector) queryDnsmasqMetric(ctx context.Context, question *dns.Questi
 	if len(t.Txt) != 1 {
 		return 0, fmt.Errorf("invalid number of TXT records: %d", len(t.Txt))
 	}
-	return strconv.ParseFloat(t.Txt[0], 10)
+	return strconv.ParseFloat(t.Txt[0], 64)
 }

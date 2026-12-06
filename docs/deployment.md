@@ -33,7 +33,7 @@ make test       # Run tests with race detector
 make fmt        # Format code (go fmt)
 make import     # Format imports (goimports)
 make vet        # Run go vet
-make lint       # Run golint
+make lint       # Run staticcheck
 make generate   # Regenerate MAC vendor database
 make clean      # Run fmt, lint, import, ineffassign, test, vet, then remove binaries
 ```
