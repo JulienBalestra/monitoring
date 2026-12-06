@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - name: fmt
+          run: make verify-fmt
+        - name: import
+          tool: golang.org/x/tools/cmd/goimports@latest
+          run: make verify-import
+        - name: vet
+          run: make vet
+        - name: lint
+          tool: honnef.co/go/tools/cmd/staticcheck@latest
+          run: make lint
+        - name: test
+          run: make test
+        - name: monitoring-amd64
+          run: make amd64 && ./bin/monitoring-linux-amd64 version
+        - name: monitoring-arm
+          run: make arm
+        - name: monitoring-arm64
+          run: make arm64
+        - name: example
+          run: go build -o /dev/null pkg/datadog/example/example.go
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '1.27'
+    - name: Install ${{ matrix.tool }}
+      if: matrix.tool
+      run: go install ${{ matrix.tool }}
+    - name: ${{ matrix.name }}
+      run: ${{ matrix.run }}
