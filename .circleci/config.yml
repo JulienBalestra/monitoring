@@ -1,78 +1,78 @@
-version: 2
+version: 2.1
 
-templates:
-  base: &base
+executors:
+  base:
     docker:
       # TS=$(date +%s)
-      # docker build ${GOPATH}/src/github.com/JulienBalestra/monitoring/.circleci/ -t julienbalestra/monitoring:${TS}
+      # docker build --platform linux/amd64 ${GOPATH}/src/github.com/JulienBalestra/monitoring/.circleci/ -t julienbalestra/monitoring:${TS}
       # docker push julienbalestra/monitoring:${TS}
-    - image: julienbalestra/monitoring:1639226218
+      # --platform linux/amd64 is required when building on Apple Silicon: CircleCI runs amd64.
+    - image: julienbalestra/monitoring:1796577783
 
 jobs:
   fmt:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make verify-fmt
 
   import:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make verify-import
 
   vet:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make vet
 
   lint:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make lint
 
   test:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make test
 
   go-generate:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make generate
     - run: make .pristine
 
   monitoring-amd64:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make amd64
-    - run: ./bin/monitoring-amd64 version
+    - run: ./bin/monitoring-linux-amd64 version
 
   monitoring-arm:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make arm
 
   monitoring-arm64:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: make arm64
 
   example:
-    <<: *base
+    executor: base
     steps:
     - checkout
     - run: go build -o /dev/null pkg/datadog/example/example.go
 
 workflows:
-  version: 2
   workflow:
     jobs:
     - fmt

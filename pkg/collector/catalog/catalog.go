@@ -39,7 +39,7 @@ import (
 	"github.com/JulienBalestra/monitoring/pkg/collector/collectors/wl"
 	datadogClient "github.com/JulienBalestra/monitoring/pkg/datadog"
 	tagStore "github.com/JulienBalestra/monitoring/pkg/tagger"
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v2"
 )
 
 func CollectorCatalog() map[string]func(*collector.Config) collector.Collector {

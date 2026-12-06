@@ -11,9 +11,10 @@ import (
 
 	"github.com/JulienBalestra/monitoring/pkg/collector"
 	"github.com/JulienBalestra/monitoring/pkg/metrics"
-	"github.com/matttproud/golang_protobuf_extensions/pbutil"
+	"github.com/matttproud/golang_protobuf_extensions/v2/pbutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 	"go.uber.org/zap"
 )
 
@@ -157,7 +158,9 @@ func (c *Collector) getMetricsFamily(req *http.Request) (map[string]*dto.MetricF
 		}
 		return families, nil
 	}
-	parser := expfmt.TextParser{}
+	// The zero value of expfmt.TextParser is invalid and panics on the first
+	// metric name it validates; it must be built with NewTextParser.
+	parser := expfmt.NewTextParser(model.UTF8Validation)
 	metricFamilies, err := parser.TextToMetricFamilies(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading text format failed: %v", err)
