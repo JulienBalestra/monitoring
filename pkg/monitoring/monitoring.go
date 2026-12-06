@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -49,12 +50,16 @@ func NewMonitoring(conf *Config) (*Monitoring, error) {
 	if conf.Hostname == "" {
 		return nil, fmt.Errorf("empty hostname")
 	}
-	if conf.DatadogClientConfig.SendInterval <= datadog.MinimalSendInterval {
+	if conf.DatadogClientConfig.SendInterval < datadog.MinimalSendInterval {
 		return nil, fmt.Errorf("SendInterval must be greater or equal to %s", datadog.MinimalSendInterval)
 	}
-	_, err := tagger.CreateTags(conf.HostTags...)
+	hostTags := mergeTags(conf.DatadogClientConfig.HostTags, conf.HostTags)
+	_, err := tagger.CreateTags(hostTags...)
 	if err != nil {
 		return nil, err
+	}
+	if len(hostTags) > 0 && conf.DatadogClientConfig.DatadogAPPKey == "" {
+		return nil, fmt.Errorf("a Datadog APP key is required to send host tags")
 	}
 
 	catalogConfig, err := catalog.ParseConfigFile(conf.ConfigFile)
@@ -62,6 +67,10 @@ func NewMonitoring(conf *Config) (*Monitoring, error) {
 		return nil, err
 	}
 
+	if conf.DatadogClientConfig.Host == "" {
+		conf.DatadogClientConfig.Host = conf.Hostname
+	}
+	conf.DatadogClientConfig.HostTags = hostTags
 	datadogClient := datadog.NewClient(conf.DatadogClientConfig)
 	err = conf.ZapConfig.Level.UnmarshalText([]byte(conf.ZapLevel))
 	if err != nil {
@@ -86,6 +95,20 @@ func NewMonitoring(conf *Config) (*Monitoring, error) {
 	}, nil
 }
 
+// mergeTags returns the tags of a, then the ones of b missing from a.
+func mergeTags(a, b []string) []string {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	var tags []string
+	for _, t := range append(slices.Clip(a), b...) {
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		tags = append(tags, t)
+	}
+	return tags
+}
+
 func (m *Monitoring) Start(ctx context.Context) error {
 	zap.L().With(zap.Int("pid", os.Getpid())).Info("starting monitoring")
 	runCtx, runCancel := context.WithCancel(ctx)
@@ -99,9 +122,16 @@ func (m *Monitoring) Start(ctx context.Context) error {
 		datadogClientWaitGroup.Done()
 	}()
 
+	collectorCatalog := catalog.CollectorCatalog()
+	for _, c := range m.catalogConfig.Collectors {
+		if _, ok := collectorCatalog[c.Name]; !ok {
+			zap.L().Warn("ignoring unknown collector from the configuration file", zap.String("collector", c.Name))
+		}
+	}
+
 	errorsChan := make(chan error, len(m.catalogConfig.Collectors))
 	collectorWaitGroup := &sync.WaitGroup{}
-	for name, newFn := range catalog.CollectorCatalog() {
+	for name, newFn := range collectorCatalog {
 		if runCtx.Err() != nil {
 			break
 		}
@@ -121,6 +151,7 @@ func (m *Monitoring) Start(ctx context.Context) error {
 					Host:            m.conf.Hostname,
 					CollectInterval: collectorToStart.Interval,
 					Options:         collectorToStart.Options,
+					Tags:            collectorToStart.Tags,
 				}
 				c := newFn(config)
 				collectorWaitGroup.Add(1)
@@ -140,8 +171,6 @@ func (m *Monitoring) Start(ctx context.Context) error {
 		"commit:"+version.Commit[:min(8, len(version.Commit))],
 	)
 	m.datadogClient.MetricClientUp(m.conf.Hostname, tags...)
-	// TODO: make it works
-	//_ = m.datadogClient.UpdateHostTags(runCtx, m.conf.HostTags)
 	var err error
 	select {
 	case <-runCtx.Done():

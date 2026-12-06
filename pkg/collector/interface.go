@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/JulienBalestra/monitoring/pkg/datadog"
@@ -34,6 +35,13 @@ type Collector interface {
 	DefaultTags() []string
 	Tags() []string
 	SubmittedSeries() float64
+}
+
+// HostTags returns the tagger tags of the host followed by the configured tags, for Collector.Tags().
+// The slice has no spare capacity: append(HostTags(conf), ...) always allocates,
+// so tags appended in a loop, or sorted by Sample.Hash(), never overwrite each other.
+func HostTags(conf *Config) []string {
+	return slices.Clip(append(conf.Tagger.GetUnstable(conf.Host), conf.Tags...))
 }
 
 func WithDefaults(c Collector) Collector {
@@ -71,6 +79,9 @@ func WithDefaults(c Collector) Collector {
 			config.Tags = append(config.Tags, d)
 		}
 	}
+	// collectors build their tags with append(c.Tags(), ...): without spare capacity,
+	// each append allocates and series can't overwrite each other's tags
+	config.Tags = slices.Clip(config.Tags)
 
 	return c
 }
@@ -112,7 +123,8 @@ func RunCollection(ctx context.Context, c Collector) error {
 
 		case <-collectorMetrics.C:
 			now := time.Now()
-			tags := append(config.Tagger.GetUnstable(config.Host), collectorTag)
+			// clipped: the success:true and success:false appends below must not share a backing array
+			tags := slices.Clip(append(config.Tagger.GetUnstable(config.Host), collectorTag))
 			_ = measures.Count(&metrics.Sample{
 				Name:  collectorMetricPrefix + "series",
 				Value: series,

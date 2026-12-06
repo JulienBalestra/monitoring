@@ -69,7 +69,7 @@ func (c *Collector) Name() string {
 }
 
 func (c *Collector) Tags() []string {
-	return append(c.conf.Tagger.GetUnstable(c.conf.Host), c.conf.Tags...)
+	return collector.HostTags(c.conf)
 }
 
 func (c *Collector) Collect(ctx context.Context) error {

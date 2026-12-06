@@ -1,6 +1,6 @@
 TARGET=monitoring
 COMMIT=$(shell git rev-parse HEAD)
-VERSION=$(shell git describe --exact-match --tags $(git log -n1 --pretty='%h'))
+VERSION=$(shell git describe --tags --always --dirty 2>/dev/null)
 
 VERSION_FLAGS=-ldflags '-s -w \
     -X github.com/JulienBalestra/dry/pkg/version.Version=$(VERSION) \
@@ -18,7 +18,7 @@ arm64:
 amd64:
 	GOOS=linux GOARCH=$@ go build -o bin/$(TARGET)-linux-$@ $(VERSION_FLAGS) main/main.go
 
-clean: fmt lint import ineffassign test vet
+clean: fmt lint import test vet
 	$(RM) -v bin/*
 
 re: clean build arm arm64 amd64

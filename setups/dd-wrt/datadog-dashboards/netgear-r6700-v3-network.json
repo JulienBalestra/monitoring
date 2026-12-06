@@ -838,7 +838,7 @@
           {
             "id": 5024270251325386,
             "definition": {
-              "title": "load.1, load.5, load.10",
+              "title": "load.1, load.5, load.15",
               "show_legend": false,
               "legend_size": "0",
               "type": "timeseries",
@@ -862,7 +862,7 @@
                   "display_type": "line"
                 },
                 {
-                  "q": "avg:load.10{$location,$host,$monitoring}",
+                  "q": "avg:load.15{$location,$host,$monitoring}",
                   "style": {
                     "palette": "dog_classic",
                     "line_type": "dotted",
@@ -1154,13 +1154,13 @@
           {
             "id": 6635493363461382,
             "definition": {
-              "title": "Sum of collector.runs over $location,$host,$monitoring by collector",
+              "title": "Sum of collector.collections over $location,$host,$monitoring by collector",
               "show_legend": false,
               "legend_size": "0",
               "type": "timeseries",
               "requests": [
                 {
-                  "q": "sum:collector.runs{$location,$host,$monitoring} by {collector}.as_count()",
+                  "q": "sum:collector.collections{$location,$host,$monitoring} by {collector}.as_count()",
                   "style": {
                     "palette": "dog_classic",
                     "line_type": "solid",

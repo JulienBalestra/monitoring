@@ -2,6 +2,10 @@
 
 All collectors implement the `Collector` interface defined in `pkg/collector/interface.go` and are registered in the catalog at `pkg/collector/catalog/catalog.go`.
 
+- **Tags**: a collector's default tags are merged with the `tags:` set for it in the YAML config, and every collector also attaches the host's tagger tags.
+- **Meta-metrics**: every periodic collector also emits `collector.series` and `collector.collections` every 5 minutes. Both are 5-minute count deltas tagged `collector:<name>` plus the host's tagger tags, and `collector.collections` also carries `success:true|false`. Daemon collectors don't emit them.
+- **Platform**: `load`, `memory` and `uptime` also build on non-Linux systems, but there `Collect` returns "`<name>` collector is not supported on this platform".
+
 ## Quick Reference
 
 | Name | Category | Mode | Default Interval | Platform |
@@ -14,7 +18,7 @@ All collectors implement the `Collector` interface defined in `pkg/collector/int
 | `network-conntrack` | Network | daemon | 10s | Linux |
 | `network-statistics` | Network | periodic | 10s | Linux |
 | `network-wireless` | Network | periodic | 10s | Linux |
-| `ping` | Network | periodic | 1m | any |
+| `ping` | Network | periodic | 1m | Linux (`ping` binary) |
 | `wl` | Network | periodic | 15s | DD-WRT |
 | `dnsmasq-queries` | DNS/DHCP | periodic | 30s | any |
 | `dnsmasq-log` | DNS/DHCP | daemon | 10s | any |
@@ -25,8 +29,8 @@ All collectors implement the `Collector` interface defined in `pkg/collector/int
 | `shelly` | IoT | periodic | 5s | any |
 | `freebox` | IoT | periodic | 10s | any |
 | `google-home` | IoT | periodic | 30s | any |
-| `bluetooth` | IoT | daemon | 30s | Linux |
-| `acaia-lunar` | IoT | daemon | 10s | Linux |
+| `bluetooth` (WIP) | IoT | daemon | 30s | Linux |
+| `acaia-lunar` (WIP) | IoT | daemon | 10s | Linux |
 | `temperature-dd-wrt` | Temperature | periodic | 2m | DD-WRT |
 | `temperature-raspberry-pi` | Temperature | periodic | 2m | Raspberry Pi |
 | `prometheus` | Services | periodic | 30s | any |
@@ -45,7 +49,7 @@ All collectors implement the `Collector` interface defined in `pkg/collector/int
 - **Default Interval**: 60s
 - **Options**: none
 - **Default Tags**: `collector:memory`
-- **Platform**: Linux (syscall.Sysinfo)
+- **Platform**: Linux (syscall.Sysinfo); elsewhere `Collect` returns "not supported"
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -56,7 +60,7 @@ All collectors implement the `Collector` interface defined in `pkg/collector/int
 | `memory.swap.total` | gauge | Total swap in bytes |
 | `memory.swap.free` | gauge | Free swap in bytes |
 
-All metrics use GaugeDeviation (only sent when value changes).
+All metrics use GaugeDeviation: sent when the value changes, and re-sent after a max age of 5m for the totals and twice the interval for the others.
 
 ---
 
@@ -67,7 +71,7 @@ All metrics use GaugeDeviation (only sent when value changes).
 - **Default Interval**: 15s
 - **Options**: none
 - **Default Tags**: `collector:load`
-- **Platform**: Linux (syscall.Sysinfo)
+- **Platform**: Linux (syscall.Sysinfo); elsewhere `Collect` returns "not supported"
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -84,7 +88,7 @@ All metrics use GaugeDeviation (only sent when value changes).
 - **Default Interval**: 5m
 - **Options**: none
 - **Default Tags**: `collector:uptime`
-- **Platform**: Linux (syscall.Sysinfo)
+- **Platform**: Linux (syscall.Sysinfo); elsewhere `Collect` returns "not supported"
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -148,9 +152,9 @@ Enriches the tagger with IP and MAC entity tags for use by other collectors.
 |--------|------|-------------|
 | `network.conntrack.entries` | gauge | Connection tracking entries |
 
-**Dynamic Tags**: `protocol`, `dport`, `ip`, `state`, `lease`, `device`.
+**Dynamic Tags**: `protocol`, `dport` (destination port range), `ip` (source), `state`, plus the source IP's tagger tags (`lease` and `device`, defaulting to `unknown`; `mac` and `vendor` when known).
 
-Parses TCP/UDP/ICMP connection states (ESTABLISHED, UNREPLIED, REPLIED) with port ranges.
+Entries are aggregated by protocol, source IP and destination port range. For TCP, `state` is the kernel's state (e.g. `ESTABLISHED`, `TIME_WAIT`, `SYN_SENT`). UDP, ICMP and `unknown` (the kernel's name for other protocols) report `UNREPLIED` or `REPLIED`. The aggregation key doesn't include the state, so `state` comes from the first entry of each aggregate.
 
 ---
 
@@ -169,6 +173,8 @@ Parses TCP/UDP/ICMP connection states (ESTABLISHED, UNREPLIED, REPLIED) with por
 | Metric | Type | Description |
 |--------|------|-------------|
 | `network.statistics.*` | count | Dynamic metrics from `/sys/class/net/*/statistics/` files |
+
+**Dynamic Tags**: `device`.
 
 Reads all files in each interface's statistics directory (e.g., `rx_bytes`, `tx_bytes`, `rx_packets`, `tx_packets`, `rx_errors`, etc.). Metric names are `network.statistics.<filename>`.
 
@@ -190,7 +196,9 @@ Reads all files in each interface's statistics directory (e.g., `rx_bytes`, `tx_
 | Metric | Type | Description |
 |--------|------|-------------|
 | `network.wireless.noise` | gauge | Wireless noise level |
-| `network.wireless.discard.retry` | gauge | Wireless discard/retry count |
+| `network.wireless.discard.retry` | count | Wireless discard/retry count |
+
+**Dynamic Tags**: `device`, `mac`.
 
 ---
 
@@ -200,18 +208,18 @@ Reads all files in each interface's statistics directory (e.g., `rx_bytes`, `tx_
 - **Mode**: periodic
 - **Default Interval**: 1m
 - **Default Tags**: `collector:ping`
-- **Platform**: any (requires ping command)
+- **Platform**: Linux: runs `ping -w <timeout> -W <timeout> -c 1` (iputils or BusyBox)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `target` | `1.1.1.1` | IP address to ping |
+| `target` | `1.1.1.1` | IP address or host name to ping (resolved to IPv4) |
 | `timeout-sec` | `2` | Ping timeout in seconds |
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `latency.icmp` | gauge | ICMP round-trip latency |
+| `latency.icmp` | gauge | ICMP round-trip latency in ms |
 
-**Dynamic Tags**: `ip`, `target`.
+**Dynamic Tags**: `ip`, `target`, plus the target's tagger tags.
 
 ---
 
@@ -230,7 +238,9 @@ Reads all files in each interface's statistics directory (e.g., `rx_bytes`, `tx_
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `network.wireless.rssi.dbm` | gauge | Wireless RSSI in dBm |
+| `network.wireless.rssi.dbm` | gauge | Wireless RSSI in dBm, per associated client |
+
+**Dynamic Tags**: the client MAC's tagger tags: `device`, `ssid`, `vendor` (written into the tagger by this collector) and `lease` (`unknown` when there is no DHCP lease).
 
 ---
 
@@ -256,7 +266,7 @@ Reads all files in each interface's statistics directory (e.g., `rx_bytes`, `tx_
 | `dnsmasq.dns.cache.insertion` | count | Cache insertions |
 | `dnsmasq.dns.cache.size` | gauge | Cache size |
 
-Queries dnsmasq via DNS CHAOS TXT records on the bind interface.
+Sends DNS CHAOS TXT queries (`hits.bind`, `misses.bind`, `evictions.bind`, `insertions.bind`, `cachesize.bind`) to dnsmasq.
 
 ---
 
@@ -276,9 +286,9 @@ Queries dnsmasq via DNS CHAOS TXT records on the bind interface.
 |--------|------|-------------|
 | `dnsmasq.dns.query` | count (Incr) | DNS query count |
 
-**Dynamic Tags**: `domain`, `type`, `ip`, `lease`.
+**Dynamic Tags**: `domain` (last two labels only: `api.datadoghq.com` becomes `datadoghq.com`), `type`, plus the client IP's tagger tags (`lease`, defaulting to `unknown`; `mac`, `vendor` and `device` when known). There is no `ip` tag.
 
-Tails the dnsmasq log file and parses query lines.
+Tails the dnsmasq log file and parses query lines. The `*.bind` queries sent by `dnsmasq-queries` are ignored.
 
 ---
 
@@ -296,7 +306,9 @@ Tails the dnsmasq log file and parses query lines.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `dnsmasq.dhcp.lease` | gauge | DHCP lease entries |
+| `dnsmasq.dhcp.lease` | gauge | Seconds until the lease expires, one series per lease |
+
+**Dynamic Tags**: `lease` (`wildcard` when the lease name is `*`), `mac`, `ip`, `vendor`.
 
 Enriches the tagger with lease names for MAC/IP entities, enabling cross-collector tag lookup.
 
@@ -316,8 +328,8 @@ No configurable options.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `wireguard.active` | gauge | Number of active peers |
-| `wireguard.inactive` | gauge | Number of inactive peers |
+| `wireguard.active` | gauge | Per peer: 1 when active (endpoint known, handshake less than 210s old), else 0 |
+| `wireguard.inactive` | gauge | Per peer: the opposite of `wireguard.active` |
 | `wireguard.transfer.received` | count | Bytes received per peer |
 | `wireguard.transfer.sent` | count | Bytes sent per peer |
 | `wireguard.handshake.age` | gauge | Seconds since last handshake per peer |
@@ -345,7 +357,7 @@ Uses the wgctrl library to query WireGuard interfaces.
 | `go_memstats_heap_alloc_bytes` | `golang.heap.alloc` | Metric name mapping |
 | `go_goroutines` | `golang.runtime.goroutines` | Metric name mapping |
 
-Wraps the Prometheus exporter to scrape WireGuard STUN peer metrics from etcd.
+Wraps the Prometheus exporter to scrape the wireguard-stun peer's own `/metrics` endpoint (its etcd backend shows up in the metric names, it isn't scraped).
 
 ---
 
@@ -367,7 +379,7 @@ Wraps the Prometheus exporter to scrape WireGuard STUN peer metrics from etcd.
 | `go_memstats_heap_alloc_bytes` | `golang.heap.alloc` | Metric name mapping |
 | `go_goroutines` | `golang.runtime.goroutines` | Metric name mapping |
 
-Wraps the Prometheus exporter to scrape WireGuard STUN registry metrics from etcd.
+Wraps the Prometheus exporter to scrape the wireguard-stun registry's own `/metrics` endpoint (its etcd backend shows up in the metric names, it isn't scraped).
 
 ---
 
@@ -395,7 +407,7 @@ Wraps the Prometheus exporter to scrape WireGuard STUN registry metrics from etc
 | `filesystem.size` | gauge | Total filesystem size |
 | `up.time` | gauge | Device uptime |
 | `power.current` | gauge | Current power draw |
-| `power.total` | gauge | Total power consumed |
+| `power.total` | count | Power consumed since the previous collection |
 | `power.on` | gauge | Relay on/off state |
 
 **Dynamic Tags**: `ip`, `mac`, `shelly-model`, `sensor`, `ssid`, `meter`, `relay`.
@@ -407,7 +419,7 @@ Wraps the Prometheus exporter to scrape WireGuard STUN registry metrics from etc
 - **Source**: `pkg/collector/collectors/freebox/freebox.go`
 - **Mode**: periodic
 - **Default Interval**: 10s
-- **Default Tags**: `collector:freebox`
+- **Default Tags**: `collector:freebox`, plus `collector:http` added by the wrapped http collector
 - **Platform**: any
 
 | Option | Default | Description |
@@ -417,7 +429,9 @@ Wraps the Prometheus exporter to scrape WireGuard STUN registry metrics from etc
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `latency.http` | gauge | HTTP request latency |
+| `latency.http` | gauge | HTTP request latency in ms |
+
+**Dynamic Tags**: same as [http](#http).
 
 Wraps the HTTP collector to monitor a Freebox router.
 
@@ -433,7 +447,7 @@ Wraps the HTTP collector to monitor a Freebox router.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| (requires `ip` option) | | Google Home device IP |
+| `ip` | (required) | Google Home device IP |
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -443,6 +457,8 @@ Wraps the HTTP collector to monitor a Freebox router.
 | `google.home.has_update` | gauge | Update available (0/1) |
 | `google.home.connected` | gauge | Connected state (0/1) |
 | `google.home.setup_state` | gauge | Setup state |
+
+**Dynamic Tags**: `mac`, `build-version`, `cast-build-revision`, `device-name`, plus the MAC's tagger tags (`ip`, `ssid`, `bssid`, `vendor`, written into the tagger by this collector).
 
 ---
 
@@ -456,8 +472,10 @@ Wraps the HTTP collector to monitor a Freebox router.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `bluetooth.rssi.dbm` | gauge | Bluetooth RSSI |
-| `bluetooth.devices` | gauge | Number of discovered devices |
+| `bluetooth.rssi.dbm` | gauge | Bluetooth RSSI, per device |
+| `bluetooth.devices` | gauge | Distinct MACs seen per vendor since start (`vendor` tag); devices without a known vendor aren't counted |
+
+**Dynamic Tags** (`bluetooth.rssi.dbm`): `mac`, `name`, `alias`, `vendor` (`unknown` by default), `address-type`, `uuids-hash`, `connected`, `trusted`, `blocked`, `paired`.
 
 ---
 
@@ -471,10 +489,10 @@ Wraps the HTTP collector to monitor a Freebox router.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `lunar-service-uuid` | `00002a80-0000-1000-8000-00805f9b34fb` | BLE service UUID |
-| `lunar-uuid` | `00001820-0000-1000-8000-00805f9b34fb` | BLE device UUID |
+| `lunar-service-uuid` | `00002a80-0000-1000-8000-00805f9b34fb` | GATT characteristic UUID written to on the scale |
+| `lunar-uuid` | `00001820-0000-1000-8000-00805f9b34fb` | Advertised service UUID used to find the scale |
 
-Acaia Lunar coffee scale integration via Bluetooth Low Energy.
+Acaia Lunar coffee scale integration via Bluetooth Low Energy. It emits no metrics yet.
 
 ---
 
@@ -496,6 +514,8 @@ Acaia Lunar coffee scale integration via Bluetooth Low Energy.
 |--------|------|-------------|
 | `temperature.celsius` | gauge | Hardware temperature |
 
+**Dynamic Tags**: `sensor:cpu`.
+
 ---
 
 ### temperature-raspberry-pi
@@ -513,6 +533,8 @@ Acaia Lunar coffee scale integration via Bluetooth Low Energy.
 | Metric | Type | Description |
 |--------|------|-------------|
 | `temperature.celsius` | gauge | CPU temperature |
+
+**Dynamic Tags**: `sensor:cpu`.
 
 ---
 
@@ -532,7 +554,16 @@ Acaia Lunar coffee scale integration via Bluetooth Low Energy.
 | `go_memstats_heap_alloc_bytes` | `golang.heap.alloc` | Metric name mapping |
 | `go_goroutines` | `golang.runtime.goroutines` | Metric name mapping |
 
-Options map Prometheus metric names (keys) to Datadog metric names (values). Only mapped metrics are collected. Handles Counter, Gauge, Summary, and Histogram types from Prometheus exposition format.
+Options other than `exporter-url` map Prometheus metric names (keys) to Datadog metric names (values); an empty value keeps the original name. Only mapped metrics are collected, and labels become `name:value` tags. The scrape times out after the collect interval. Text and protobuf exposition formats are supported:
+
+| Prometheus type | Datadog metrics |
+|-----------------|-----------------|
+| Counter | `<name>` (count) |
+| Gauge | `<name>` (gauge) |
+| Summary | `<name>.count` (count), `<name>.sum` (gauge), `<name>` per quantile (gauge, `quantile:` tag), `<name>.avg` (gauge, sum/count) |
+| Histogram | `<name>.count` (count), `<name>.sum` (gauge), `<name>` per bucket (gauge of the cumulative count, `le:` tag), `<name>.avg` (gauge, sum/count) |
+
+`.avg` is skipped while the count or the sum is 0.
 
 ---
 
@@ -579,7 +610,7 @@ Wraps the Prometheus exporter for CoreDNS.
 | `go_memstats_heap_alloc_bytes` | `golang.heap.alloc` | Heap allocation |
 | `go_goroutines` | `golang.runtime.goroutines` | Goroutines |
 
-Wraps the Prometheus exporter for etcd.
+Wraps the Prometheus exporter for etcd. etcd exposes `etcd_disk_wal_write_bytes_total` and `etcd_debugging_mvcc_total_put_size_in_bytes` as gauges; they are converted to counts.
 
 ---
 
@@ -598,7 +629,7 @@ Wraps the Prometheus exporter for etcd.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `latency.http` | gauge | HTTP request latency |
+| `latency.http` | gauge | HTTP request latency in ms |
 
 **Dynamic Tags**: `code`, `url`, `host-target`, `method`, `path`, `port`, `ip`, `scheme`.
 
@@ -634,7 +665,7 @@ Wraps the Prometheus exporter for etcd.
 |--------|------|-------------|
 | `client.sent.metrics.bytes` | count | Compressed bytes sent to Datadog API |
 | `client.sent.metrics.series` | count | Number of series sent |
-| `client.metrics.errors` | count | Send failures |
+| `client.metrics.errors` | count | Failed periodic series flushes |
 | `client.metrics.store.aggregations` | count | Series merged during aggregation |
 | `client.sent.logs.bytes` | count | Log bytes sent |
 | `client.logs.errors` | count | Log send failures |

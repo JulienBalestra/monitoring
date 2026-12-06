@@ -35,7 +35,7 @@ func (c *Collector) DefaultTags() []string {
 }
 
 func (c *Collector) Tags() []string {
-	return append(c.conf.Tagger.GetUnstable(c.conf.Host), c.conf.Tags...)
+	return collector.HostTags(c.conf)
 }
 
 func (c *Collector) DefaultOptions() map[string]string {
@@ -58,7 +58,7 @@ func (c *Collector) Name() string {
 
 func (c *Collector) Collect(_ context.Context) error {
 	now := time.Now()
-	tags := c.conf.Tagger.GetUnstable(c.conf.Host)
+	tags := c.Tags()
 
 	entities, keys, tagsNumber := c.conf.Tagger.Stats()
 	c.measures.GaugeDeviation(&metrics.Sample{

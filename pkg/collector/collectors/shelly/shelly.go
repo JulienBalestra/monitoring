@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,7 +73,7 @@ func (c *Collector) DefaultTags() []string {
 }
 
 func (c *Collector) Tags() []string {
-	return append(c.conf.Tagger.GetUnstable(c.conf.Host), c.conf.Tags...)
+	return collector.HostTags(c.conf)
 }
 
 func (c *Collector) DefaultOptions() map[string]string {
@@ -136,12 +137,12 @@ func (c *Collector) Collect(ctx context.Context) error {
 	if len(s.Mac) != 12 {
 		return fmt.Errorf("invalid mac address: %q", s.Mac)
 	}
-	tags := append(c.conf.Tagger.GetUnstable(c.conf.Host),
+	// clipped: the sensor, ssid, meter and relay tags are appended to it, they must not share a backing array
+	tags := slices.Clip(append(c.Tags(),
 		"ip:"+s.WifiSTA.IP,
 		"mac:"+parseMac(s.Mac),
 		"shelly-model:plug",
-		"collector:"+CollectorName,
-	)
+	))
 	now := time.Now()
 	c.measures.GaugeDeviation(&metrics.Sample{
 		Name:  "temperature.celsius",

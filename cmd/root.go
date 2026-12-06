@@ -2,6 +2,7 @@ package root
 
 import (
 	"context"
+	"os"
 	"sync"
 	"time"
 
@@ -35,7 +36,7 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 	flags.AddFlags(fs, monitoringConfig)
 
 	timezone := time.Local.String()
-	fs.StringVar(&timezone, "timezone", timezone, "timezone")
+	fs.StringVar(&timezone, "timezone", timezone, "IANA timezone, e.g. UTC or Europe/Paris")
 
 	root.Flags().AddFlagSet(fs)
 	root.PreRunE = func(cmd *cobra.Command, args []string) error {
@@ -43,9 +44,9 @@ func NewRootCommand(ctx context.Context) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		err = env.DefaultFromEnv(&monitoringConfig.DatadogClientConfig.DatadogAPPKey, flags.DatadogAPPKeyFlag, "DATADOG_APP_KEY")
-		if err != nil {
-			return err
+		// the APP key is only required to send host tags, NewMonitoring validates it
+		if monitoringConfig.DatadogClientConfig.DatadogAPPKey == "" {
+			monitoringConfig.DatadogClientConfig.DatadogAPPKey = os.Getenv("DATADOG_APP_KEY")
 		}
 		tz, err := time.LoadLocation(timezone)
 		if err != nil {

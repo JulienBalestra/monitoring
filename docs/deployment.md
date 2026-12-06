@@ -4,41 +4,50 @@
 
 ### Prerequisites
 
-- Go toolchain (1.23+)
+- Go 1.26+ (`go.mod`); CI builds with Go 1.27
+- [staticcheck](https://staticcheck.dev) for `make lint` and [goimports](https://pkg.go.dev/golang.org/x/tools/cmd/goimports) for `make import`
 
 ### Build Targets
 
 ```bash
-make amd64     # Build for x86_64
-make arm64     # Build for ARM64 (Raspberry Pi 4)
-make arm       # Build for ARM (DD-WRT routers)
-make re        # Clean and rebuild all architectures
+make build     # Native build to bin/monitoring (Linux or macOS)
+make amd64     # Linux x86_64 to bin/monitoring-linux-amd64
+make arm64     # Linux ARM64 (Raspberry Pi 4) to bin/monitoring-linux-arm64
+make arm       # Linux ARM (DD-WRT routers) to bin/monitoring-linux-arm
+make re        # clean, then build all of the above
 ```
 
-Binaries are output to `bin/monitoring-{amd64,arm64,arm}`.
+`amd64`, `arm64` and `arm` always cross-compile for Linux (`GOOS=linux`). For a specific ARM version, set `GOARM`:
 
-Version and commit are embedded at build time via ldflags:
-- `github.com/JulienBalestra/dry/pkg/version.Version`
-- `github.com/JulienBalestra/dry/pkg/version.Commit`
-
-For specific ARM versions, set `GOARM`:
 ```bash
 GOARM=7 make arm
 ```
 
+The version and commit are embedded with ldflags: `github.com/JulienBalestra/dry/pkg/version.Version` gets `git describe --tags --always --dirty`, and `.Commit` gets the HEAD commit. `monitoring version` prints them.
+
+#### macOS
+
+`make build` works on macOS, which is handy for development. The `load`, `memory` and `uptime` collectors are Linux-only: elsewhere they build, but each collection logs a "not supported on this platform" error. Collectors that read `/proc` or `/sys` fail the same way. These errors are logged per collection and don't stop the process.
+
 ### Other Targets
 
 ```bash
-make test       # Run tests with race detector
-make fmt        # Format code (go fmt)
-make import     # Format imports (goimports)
-make vet        # Run go vet
-make lint       # Run staticcheck
-make generate   # Regenerate MAC vendor database
-make clean      # Run fmt, lint, import, ineffassign, test, vet, then remove binaries
+make test           # go test -race; also regenerates pkg/collector/catalog/fixtures/gen-collectors.yaml
+make fmt            # go fmt
+make import         # goimports
+make vet            # go vet
+make lint           # staticcheck
+make verify-fmt     # fmt, then fail if the working tree changed (CI)
+make verify-import  # import, then fail if the working tree changed (CI)
+make clean          # fmt, lint, import, test and vet, then remove bin/*
+make generate       # Regenerate the MAC vendor database
 ```
 
-`clean` requires [ineffassign](https://github.com/gordonklaus/ineffassign) to be installed.
+`make generate` downloads the IEEE OUI list from `standards-oui.ieee.org` and writes `$GOPATH/src/github.com/JulienBalestra/monitoring/pkg/macvendor/generated/generated.go`. It needs `GOPATH` set, and the repository checked out at that path.
+
+### CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `verify-fmt`, `verify-import`, `vet`, `lint` and `test`. It also builds the `amd64` (then runs `monitoring version`), `arm` and `arm64` binaries, and `pkg/datadog/example`.
 
 ## DD-WRT Router
 
@@ -51,13 +60,16 @@ Reference: `setups/dd-wrt/router/`
 
 ### Build and Deploy
 
+Copy the binary and the three setup files to the USB storage (`/tmp/mnt/sda1/`):
+
 ```bash
-make arm && scp bin/monitoring-arm root@192.168.1.1:/tmp/mnt/sda1/monitoring
+make arm
+scp bin/monitoring-linux-arm root@192.168.1.1:/tmp/mnt/sda1/monitoring
+scp setups/dd-wrt/router/{config.yaml,environment,monitoring.sh} root@192.168.1.1:/tmp/mnt/sda1/
+ssh root@192.168.1.1 chmod +x /tmp/mnt/sda1/monitoring /tmp/mnt/sda1/monitoring.sh
 ```
 
 ### Files
-
-Deploy to the USB storage (`/tmp/mnt/sda1/`):
 
 - `monitoring` - the binary
 - `config.yaml` - collector configuration
@@ -71,15 +83,20 @@ export DATADOG_API_KEY="your-api-key"
 export DATADOG_APP_KEY="your-app-key"
 ```
 
+The APP key is required because `monitoring.sh` sets `--datadog-host-tags`.
+
 ### Startup Script
 
 The `monitoring.sh` script kills any previous instance, sources the environment, and launches the binary:
 
 ```bash
 #!/bin/sh
+
 PID_FILE=/tmp/monitoring.pid
 kill $(cat ${PID_FILE})
+
 source /tmp/mnt/sda1/environment
+
 exec /tmp/mnt/sda1/monitoring \
     --pid-file=${PID_FILE} \
     --datadog-host-tags=os:dd-wrt \
@@ -94,6 +111,8 @@ In DD-WRT Administration > Commands, add as a startup script:
 ```bash
 until /tmp/mnt/sda1/monitoring.sh;do sleep 1;done
 ```
+
+The loop retries every second while the script fails, for example before the USB storage is mounted. `monitoring` exits 1 on error and 0 after a clean SIGINT/SIGTERM shutdown.
 
 ### Typical Collectors
 
@@ -120,7 +139,7 @@ collectors:
 
 Reference: `setups/dd-wrt/repeater-bridge/`
 
-Same deployment process as the router, with a reduced collector set (no dnsmasq collectors since DHCP runs on the main router):
+Same deployment as the router, using the files from `setups/dd-wrt/repeater-bridge/`. It runs fewer collectors and no dnsmasq ones, since DHCP runs on the main router:
 
 ```yaml
 collectors:
@@ -146,7 +165,7 @@ Reference: `setups/raspberry-pi-wireguard/`
 
 ```bash
 make arm64
-sudo cp bin/monitoring-arm64 /usr/local/bin/monitoring
+sudo cp bin/monitoring-linux-arm64 /usr/local/bin/monitoring
 sudo mkdir -p /etc/monitoring
 sudo cp setups/raspberry-pi-wireguard/config.yaml /etc/monitoring/config.yaml
 sudo cp setups/raspberry-pi-wireguard/environment /etc/monitoring/environment
@@ -159,6 +178,8 @@ sudo cp setups/raspberry-pi-wireguard/monitoring.service /etc/systemd/system/mon
 DATADOG_API_KEY="your-api-key"
 DATADOG_APP_KEY="your-app-key"
 ```
+
+The APP key is required because the service sets `--datadog-host-tags`.
 
 ### Systemd Service
 
@@ -173,6 +194,7 @@ Documentation=https://github.com/JulienBalestra/monitoring
 Environment=DATADOG_API_KEY=
 Environment=DATADOG_APP_KEY=
 EnvironmentFile=/etc/monitoring/environment
+
 ExecStart=/usr/local/bin/monitoring \
     --datadog-host-tags=os:2004.1 \
     --pid-file=/run/monitoring.pid \
@@ -209,40 +231,46 @@ collectors:
 
 ## Development
 
-Reference: `setups/dev/`
-
-For local development, use a minimal config:
-
-```yaml
-collectors:
-  - name: etcd
-```
-
-Run directly:
+Build natively and run with a small config:
 
 ```bash
-make amd64 && bin/monitoring-amd64 \
-    --config-file=setups/dev/config.yaml \
+make build
+cat > config.local.yaml <<EOF
+collectors:
+  - name: golang
+  - name: load
+EOF
+export DATADOG_API_KEY="your-api-key"
+bin/monitoring \
+    --config-file=config.local.yaml \
+    --pid-file=/tmp/monitoring-dev.pid \
+    --log-level=debug \
     --log-output=stdout
 ```
+
+`setups/dev/config.yaml` runs only the `etcd` collector, which scrapes a local etcd at `http://127.0.0.1:2379/metrics`.
 
 ## Secrets
 
 - Never commit real API keys. The `environment` files in `setups/` contain placeholder values.
-- Use environment files or env vars to pass `DATADOG_API_KEY` and `DATADOG_APP_KEY`.
+- Use environment files or env vars to pass `DATADOG_API_KEY`, and `DATADOG_APP_KEY` when host tags are set.
 
 ## Logging
 
-Output paths are configured via `--log-output` (comma-separated):
+Output paths are configured via `--log-output` (comma-separated). The default is `stderr,datadog://zap`.
 
 | Output | Description |
 |--------|-------------|
-| `stdout` | Standard output |
+| `stdout` / `stderr` | Standard output / error |
+| `/path/to/file` | Append to a file |
 | `datadog://zap` | Forward logs to the Datadog Logs API |
-| `/path/to/file` | Write logs to a file |
 
-Log levels: `debug`, `info`, `warn`, `error`, `dpanic`, `panic`, `fatal`
+`datadog://zap` buffers the logs in memory and sends them every minute, or sooner once 1MB is buffered, and again on exit. While Datadog can't be reached, it retries every minute, keeps up to 4MB and drops older logs beyond that.
+
+Logs are JSON lines with the keys `ts` (epoch seconds), `l` (level), `m` (message), `c` (caller) and `host`, with zap's production sampling. Log levels: `debug`, `info`, `warn`, `error`, `dpanic`, `panic`, `fatal`.
+
+Data goes to the Datadog US1 site (`api.datadoghq.com`, `http-intake.logs.datadoghq.com`); there is no option for other sites.
 
 ## Datadog Dashboards
 
-Pre-built dashboard JSON files are available in `setups/dd-wrt/datadog-dashboards/`. These can be imported into Datadog for visualization.
+`setups/dd-wrt/datadog-dashboards/netgear-r6700-v3-network.json` is a dashboard for the DD-WRT router setup, to import into Datadog.

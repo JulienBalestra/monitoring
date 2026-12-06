@@ -1,6 +1,6 @@
 # Library Usage
 
-The `datadog`, `metrics`, and `tagger` packages can be imported independently into your own Go programs. You don't need to run the full monitoring daemon to use them.
+The `datadog`, `datadog/forward`, `metrics`, and `tagger` packages can be imported independently into your own Go programs to send metrics and logs straight to the Datadog API, without a Datadog Agent. You don't need to run the full monitoring daemon to use them.
 
 ## Quick Start
 
@@ -75,45 +75,48 @@ func main() {
 
 ```go
 c := datadog.NewClient(&datadog.Config{
-    Host:          "hostname",        // Required: appears on all metrics
-    DatadogAPIKey: "api-key",         // Required: Datadog API key
-    DatadogAPPKey: "app-key",         // Required for UpdateHostTags
-    SendInterval:  time.Second * 60,  // Batch send interval (min 5s, default 60s)
-    ChanSize:      0,                 // Buffer size for ChanSeries (0 = unbuffered)
-    ClientMetrics: &datadog.ClientMetrics{}, // Optional: track send statistics
+    Host:          "hostname",               // Used in the host tags and logs URLs; series carry their own Host
+    HostTags:      []string{"os:linux"},     // Optional: sent by Run after its first successful flush, then hourly (needs the APP key)
+    DatadogAPIKey: "api-key",                // Required: Datadog API key
+    DatadogAPPKey: "app-key",                // Required for HostTags and UpdateHostTags
+    SendInterval:  time.Second * 60,         // Batch send interval, >= 5s; lower values (or 0) become 60s
+    ChanSize:      0,                        // Buffer size for ChanSeries (0 = unbuffered)
+    ClientMetrics: &datadog.ClientMetrics{}, // Optional: created when nil
 })
 ```
+
+`NewClient` writes the effective `SendInterval` back into the `Config`. The `Logger` field is unused.
 
 ### Methods
 
 | Method | Description |
 |--------|-------------|
-| `Run(ctx)` | Background loop: reads from `ChanSeries`, aggregates, sends every `SendInterval`. Flushes pending series on context cancellation. Run in a goroutine. |
+| `Run(ctx)` | Background loop: reads from `ChanSeries`, aggregates, sends every `SendInterval`. Sends `HostTags` in a goroutine after the first successful flush, then hourly; failures are retried with backoff, and `400`/`401`/`403` stop the updates. Flushes pending series on context cancellation (5s timeout). Run in a goroutine. |
 | `SendSeries(ctx, []Series)` | Synchronous send. Compresses with zlib and POSTs to Datadog API. |
-| `SendLogs(ctx, *bytes.Buffer)` | Send logs to Datadog Logs API. |
-| `UpdateHostTags(ctx, []string)` | Update host tags in Datadog (requires APP key). |
-| `MetricClientUp(host, tags...)` | Send a `client.up` gauge (value 1) via the channel. |
+| `SendLogs(ctx, *bytes.Buffer)` | Send logs to Datadog Logs API. The buffer must already be zlib-compressed (the [log forwarder](#forwarding-logs) does it). |
+| `UpdateHostTags(ctx, []string)` | Replace the host tags of `Host` in Datadog (requires APP key). Plain JSON, no compression. |
+| `MetricClientUp(host, tags...)` | Send a `client.up` gauge (value 1) via the channel. Blocks until `Run` reads it. |
 | `MetricClientShutdown(ctx, host, tags...)` | Send a `client.shutdown` gauge synchronously. |
 
 ### Client Statistics
 
-When `ClientMetrics` is provided in the config, the client tracks:
+The client always tracks these statistics in `c.Stats` (the `ClientMetrics` from the config, or one created by `NewClient`). Take its embedded `RWMutex` read lock to read them:
 
 | Field | Description |
 |-------|-------------|
 | `SentSeriesBytes` | Compressed bytes sent |
 | `SentSeries` | Number of series sent |
-| `SentSeriesErrors` | Send failures |
+| `SentSeriesErrors` | Failed periodic flushes in `Run` |
 | `StoreAggregations` | Series merged during aggregation |
 | `SentLogsBytes` | Log bytes sent |
 | `SentLogsErrors` | Log send failures |
 
 ## Using Measures
 
-`Measures` provides a higher-level API on top of the channel, handling deduplication and delta computation. See [Metrics System](metrics-system.md) for full details.
+`Measures` provides a higher-level API on top of the channel, handling deduplication and delta computation. See [Metrics System](metrics-system.md) for full details. A `Measures` is not goroutine-safe: create one per goroutine.
 
 ```go
-m := metrics.NewMeasures(client.ChanSeries)
+m := metrics.NewMeasures(c.ChanSeries)
 
 // Gauge - send immediately
 m.Gauge(&metrics.Sample{
@@ -148,7 +151,7 @@ m.Count(&metrics.Sample{
 | `GaugeDeviation` | Value may be stable; skip unchanged values |
 | `Count` | Monotonically increasing counter (computes delta) |
 | `CountWithNegativeReset` | Counter that can reset to zero |
-| `Incr` | Incremental values that accumulate before delta |
+| `Incr` | Value already is a delta per collection (sent from the second call) |
 
 ## Using the Tagger
 
@@ -172,14 +175,42 @@ m.Gauge(&metrics.Sample{
     Value: 1,
     Time:  time.Now(),
     Host:  "my-host",
-    Tags:  append(t.GetUnstable("my-host"), "extra:tag"),
+    Tags:  append(tags, "extra:tag"),
 })
 ```
 
+## Forwarding Logs
+
+`forward.NewDatadogForwarder` returns a zap sink that sends the logs to the Datadog Logs API through the client (any `forward.LogsSender` works):
+
+```go
+import (
+    "github.com/JulienBalestra/monitoring/pkg/datadog/forward"
+    "go.uber.org/zap"
+)
+
+// once per process: zap sinks are registered globally
+err := zap.RegisterSink(forward.DatadogZapScheme, forward.NewDatadogForwarder(context.Background(), c))
+if err != nil {
+    panic(err)
+}
+zc := zap.NewProductionConfig()
+zc.OutputPaths = append(zc.OutputPaths, forward.DatadogZapOutput) // "datadog://zap"
+logger, err := zc.Build()
+if err != nil {
+    panic(err)
+}
+defer logger.Sync() // sends the logs still buffered
+logger.Info("hello from my program")
+```
+
+The sink buffers the log lines and sends them in a background goroutine every minute, or as soon as 1MB is buffered. After a failed send, it only retries on the next minute. `Sync()` waits for an in-flight send, then sends what is left, with its own 45s timeout. When Datadog can't be reached, failed batches are kept up to 4MB in total, under the 5MB intake limit; beyond that, logs are dropped. Cancelling the context stops the background sending, and `Sync()` still works afterwards.
+
 ## Design Notes
 
-- **Channel-based**: Metrics are submitted asynchronously via `ChanSeries`. Multiple goroutines can write safely.
-- **Aggregation**: The `Run()` loop merges series with the same metric name, host, type, interval, and tags before sending. This reduces API calls.
+- **Channel-based**: Metrics are submitted via `ChanSeries`. Multiple goroutines can write safely; with the default unbuffered channel, each write blocks until `Run()` reads it.
+- **Aggregation**: The `Run()` loop merges series with the same metric name, host, type, interval, and tags before sending. There is one request per `SendInterval`; aggregation keeps its payload small.
 - **Graceful shutdown**: Cancel the context passed to `Run()`. It flushes pending series with a 5-second timeout before returning.
-- **Compression**: All payloads are zlib-compressed (best compression) before sending.
+- **Compression**: Series and logs payloads are zlib-compressed (best compression); host tags are plain JSON.
 - **Send interval**: Must be >= 5 seconds. If set below this, defaults to 60 seconds.
+- **Datadog site**: The endpoints are hard-coded to the US1 site (`datadoghq.com`). TLS certificates are not verified.

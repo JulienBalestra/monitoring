@@ -43,7 +43,7 @@ func (c *Collector) DefaultTags() []string {
 }
 
 func (c *Collector) Tags() []string {
-	return append(c.conf.Tagger.GetUnstable(c.conf.Host), c.conf.Tags...)
+	return collector.HostTags(c.conf)
 }
 
 func (c *Collector) DefaultOptions() map[string]string {
@@ -93,7 +93,7 @@ func (c *Collector) Collect(_ context.Context) error {
 		Value: t,
 		Time:  time.Now(),
 		Host:  c.conf.Host,
-		Tags:  append(c.conf.Tagger.GetUnstableWithDefault(c.conf.Host), "sensor:cpu"),
+		Tags:  append(c.Tags(), "sensor:cpu"),
 	}, c.conf.CollectInterval*2)
 	return nil
 }

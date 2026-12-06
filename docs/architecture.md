@@ -2,7 +2,7 @@
 
 ## Overview
 
-The monitoring application is a single-binary daemon that runs multiple metric collectors concurrently and sends their output to the Datadog API. Each collector runs in its own goroutine and submits metrics through a shared channel to a central Datadog client.
+The monitoring application is a single-binary daemon that runs multiple metric collectors concurrently and sends their output to the Datadog API, without a Datadog Agent. Each collector runs in its own goroutine and submits metrics through a shared channel to a central Datadog client. Logs go to Datadog through a zap sink (see [Logs](#logs)).
 
 ```
                           +-------------------+
@@ -26,12 +26,12 @@ The monitoring application is a single-binary daemon that runs multiple metric c
                                    |
                           +--------v----------+
                           |    ChanSeries     |
-                          |  (buffered chan)   |
+                          | (unbuffered chan) |
                           +--------+----------+
                                    |
                           +--------v----------+
                           | AggregationStore  |
-                          | (batch + dedup)   |
+                          | (merge by series) |
                           +--------+----------+
                                    |
                           +--------v----------+
@@ -47,43 +47,75 @@ The monitoring application is a single-binary daemon that runs multiple metric c
 
 ## Startup Sequence
 
-1. **`main/main.go`** creates a context and the root Cobra command.
-2. **`cmd/root.go`** parses CLI flags, resolves env vars for API keys, and creates a `monitoring.Config`.
+1. **`main/main.go`** creates a context and the root Cobra command, and exits with code 1 when the command returns an error.
+2. **`cmd/root.go`**:
+   - parses the CLI flags;
+   - reads the API key from `--datadog-api-key` or `DATADOG_API_KEY` (required), and the APP key from `--datadog-app-key` or `DATADOG_APP_KEY` (optional);
+   - loads `--timezone` into `time.Local`;
+   - writes the PID file;
+   - starts the signal handling goroutine.
 3. **`monitoring.NewMonitoring()`**:
-   - Parses the YAML config file via `catalog.ParseConfigFile()`.
-   - Creates the Datadog client.
-   - Configures zap logging with an optional Datadog log forwarder sink (`datadog://zap`).
+   - Rejects an empty hostname, a send interval below 5s, malformed host tags, and host tags without an APP key.
+   - Parses the YAML config file strictly via `catalog.ParseConfigFile()`, so unknown keys are errors.
+   - Copies the hostname and host tags into the Datadog client config, then creates the client.
+   - Registers the `datadog://zap` sink, builds the zap logger from `--log-level` and `--log-output`, replaces the global logger and redirects the standard library logger to it.
+   - Creates the tagger.
 4. **`monitoring.Start()`**:
    - Launches the Datadog client goroutine (`client.Run()`).
-   - Iterates the collector catalog, matching entries from the config file.
-   - Starts each configured collector in its own goroutine via `collector.RunCollection()`.
-   - Sends a `client.up` metric.
-   - Waits for context cancellation or a collector error.
-   - On shutdown: sends `client.shutdown`, waits for collectors to finish, then stops the Datadog client (flushing pending series).
+   - Logs a warning for each config entry that matches no registered collector.
+   - Starts each configured collector instance in its own goroutine via `collector.RunCollection()`.
+   - Sends a `client.up` metric, tagged with `commit:<sha>` and the tags the tagger holds for the hostname.
+   - Waits for context cancellation, or for the first `RunCollection()` return of any collector, which is treated as fatal even when it returns no error.
+   - On shutdown: sends `client.shutdown` synchronously (5s timeout), waits for the collectors to finish, then stops the Datadog client. The client flushes the pending series with a 5s timeout.
 
 ## Collector Lifecycle
 
 ### Periodic Collectors (`IsDaemon() == false`)
 
-`RunCollection()` creates a ticker at `CollectInterval` and calls `Collect()` on each tick. Every 5 minutes it also emits meta-metrics:
+`RunCollection()` creates a ticker at `CollectInterval` and calls `Collect()` on each tick. The first collection happens one interval after start. A failed collection is logged and counted, and the next tick runs anyway.
 
-- `collector.series` (count) - total series submitted by this collector
-- `collector.collections` (count, tagged `success:true/false`) - collection attempts
+Every 5 minutes it also emits meta-metrics, tagged with `collector:<name>` and the tags the tagger holds for the hostname:
+
+- `collector.series` (count): series submitted by this collector during the last 5 minutes
+- `collector.collections` (count, tagged `success:true/false`): collection attempts during the last 5 minutes
+
+Both are deltas computed by `Measures.Count`. The first values arrive about 10 minutes after start, and zero deltas are not sent.
 
 ### Daemon Collectors (`IsDaemon() == true`)
 
-`RunCollection()` calls `Collect()` once. The collector manages its own event loop internally (e.g., tailing a log file or polling with a custom interval). It must respect `ctx.Done()` for shutdown.
+`RunCollection()` calls `Collect()` once. The collector manages its own event loop internally (e.g., tailing a log file or polling with a custom interval). It must respect `ctx.Done()` for shutdown. Daemons get no meta-metrics. If `Collect()` returns before the context is done, even with a nil error, the whole process shuts down.
 
 ### Configuration Merging
 
-`WithDefaults()` merges user-provided config with collector defaults:
-- **Options**: user options take priority; missing keys filled from `DefaultOptions()`
-- **Tags**: user tags merged with `DefaultTags()` (no duplicates)
-- **Interval**: user interval used if non-zero, otherwise `DefaultCollectInterval()`
+Every collector constructor calls `collector.WithDefaults()`, which merges the YAML config with the collector defaults:
+- **Options**: user options take priority; missing keys are filled from `DefaultOptions()`
+- **Tags**: the YAML `tags:` are merged with `DefaultTags()`, without duplicates. Collectors return them through `collector.HostTags(conf)`: the host's tagger tags plus these tags, in a slice with no spare capacity, so each `append(c.Tags(), ...)` allocates and series built in a loop never share a backing array.
+- **Interval**: the YAML interval is used if non-zero, otherwise `DefaultCollectInterval()`
+
+## Host Tags
+
+`--datadog-host-tags` are sent by a goroutine of the Datadog client, so the series loop never waits for them. The first update happens after the first successful series flush, once the host is known to Datadog, then every hour. The client calls `PUT /api/v1/tags/hosts/<hostname>`, which requires the APP key.
+
+A failed update is retried after 1 minute, doubling up to 1 hour; a `404` is retried too, since a new host can take a moment to appear. A `400`, `401` or `403` stops the updates with an error log, because retrying can't fix the tags or the keys.
+
+## Logs
+
+With `datadog://zap` in `--log-output` (the default), the zap sink in `pkg/datadog/forward/` buffers the JSON log lines. It sends them zlib-compressed to the Datadog Logs intake:
+- every minute, or as soon as 1MB is buffered;
+- at exit, when `exit.Exit()` syncs the logger.
+
+The sending happens in a background goroutine, outside zap's sink lock. When Datadog can't be reached, failed batches are kept and retried on the next minute, not sooner, up to 4MB buffered in total: one batch stays under the 5MB intake limit. Beyond that, logs are dropped and a warning reports the dropped bytes. The exit sync waits for an in-flight send, then sends what is left.
 
 ## Signal Handling
 
-The application registers OS signal handlers via `signals.NotifySignals()`. On receiving an OS signal, it prints the tagger state (all entities and their tags) via `m.Tagger.Print()`, then cancels the context to trigger graceful shutdown.
+The application registers OS signal handlers via `signals.NotifySignals()` from `github.com/JulienBalestra/dry`:
+
+| Signal | Effect |
+|--------|--------|
+| `SIGUSR1` | Prints the tagger state (all entities and their tags) via `m.Tagger.Print()`, keeps running |
+| `SIGUSR2` | Dumps all goroutine stacks to stdout, keeps running |
+| `SIGHUP` | Ignored |
+| `SIGINT`, `SIGTERM` | Cancel the context to trigger a graceful shutdown |
 
 ## Tagger System
 
@@ -98,7 +130,11 @@ Operations:
 - **Update** - Replace all values for a key
 - **Replace** - Replace all tags for an entity
 - **Get / GetUnstable** - Retrieve tags (sorted / unsorted)
-- **GetUnstableWithDefault** - Retrieve tags with fallback defaults for missing keys
+- **GetWithDefault / GetUnstableWithDefault** - Retrieve tags with fallback defaults for missing keys
+- **GetIndexed** - Retrieve tags as a set
+- **Stats / Print** - Count entities, keys and tags / print the whole store
+
+Tags are built with `NewTag(key, value)` (validated), `NewTagUnsafe(key, value)` or `CreateTags("key:value", ...)`.
 
 Cross-collector enrichment example:
 - `dnsmasq-dhcp` populates lease names for MAC/IP entities
@@ -118,6 +154,8 @@ Cross-collector enrichment example:
 | `pkg/metrics/` | Sample, Series, Measures (gauge/count methods), AggregationStore |
 | `pkg/datadog/` | HTTP client for Datadog API (series, logs, host tags) |
 | `pkg/datadog/forward/` | Zap log sink that forwards logs to Datadog |
+| `pkg/datadog/example/` | Example program using the Datadog client as a library (built in CI) |
 | `pkg/tagger/` | Dynamic tag store with entity/key/value hierarchy |
 | `pkg/conntrack/` | Linux `/proc/net/ip_conntrack` parser |
 | `pkg/macvendor/` | MAC address vendor lookup (generated database) |
+| `pkg/macvendor/main/` | Generator of the MAC vendor database (`make generate`) |

@@ -8,88 +8,191 @@ import (
 	"sync"
 	"time"
 
-	"github.com/JulienBalestra/monitoring/pkg/datadog"
 	"go.uber.org/zap"
 )
 
 const (
-	DatadogZapScheme  = "datadog"
-	DatadogZapOutput  = DatadogZapScheme + "://zap"
-	bufferSize        = 1000000
-	bufferSyncTrigger = bufferSize + (bufferSize * 0.15)
+	DatadogZapScheme = "datadog"
+	DatadogZapOutput = DatadogZapScheme + "://zap"
+
+	defaultFlushInterval  = time.Minute
+	defaultFlushThreshold = 1 << 20 // flush before the interval once the buffer reaches 1MB
+	// drop logs beyond 4MB when Datadog can't be reached: a batch stays under
+	// the 5MB uncompressed payload limit of the Datadog logs intake
+	defaultMaxBufferSize = 4 << 20
+	sendTimeout          = 45 * time.Second
 )
 
+// LogsSender sends a zlib compressed buffer of logs to Datadog, *datadog.Client implements it.
+type LogsSender interface {
+	SendLogs(ctx context.Context, buffer *bytes.Buffer) error
+}
+
+// Forwarder is a zap.Sink buffering the logs and sending them to Datadog in the background.
 type Forwarder struct {
-	mu     *sync.Mutex
-	buffer *bytes.Buffer
+	// mu protects buffer and droppedBytes
+	mu           sync.Mutex
+	buffer       *bytes.Buffer
+	droppedBytes int
 
-	c *datadog.Client
+	// sendMu serializes the flushes: Sync waits for an in-flight send, and for the logs it requeues.
+	// Never log with zap while holding it: zap calls Sync while holding its sink lock.
+	sendMu sync.Mutex
 
-	lastSync time.Time
-	ctx      context.Context
+	sender LogsSender
+	ctx    context.Context
+	flushC chan struct{}
+
+	flushInterval  time.Duration
+	flushThreshold int
+	maxBufferSize  int
 }
 
-func (f *Forwarder) Write(p []byte) (n int, err error) {
+// NewDatadogForwarder returns a zap sink factory to register with zap.RegisterSink(DatadogZapScheme, ...).
+// Each sink sends its logs every minute, or sooner when 1MB is buffered, until ctx is done.
+// Sync sends the remaining logs, even after ctx is done.
+func NewDatadogForwarder(ctx context.Context, sender LogsSender) func(*url.URL) (zap.Sink, error) {
+	return func(_ *url.URL) (zap.Sink, error) {
+		f := newForwarder(ctx, sender, defaultFlushThreshold, defaultMaxBufferSize)
+		go f.run()
+		return f, nil
+	}
+}
+
+func newForwarder(ctx context.Context, sender LogsSender, flushThreshold, maxBufferSize int) *Forwarder {
+	return &Forwarder{
+		buffer:         &bytes.Buffer{},
+		sender:         sender,
+		ctx:            ctx,
+		flushC:         make(chan struct{}, 1),
+		flushInterval:  defaultFlushInterval,
+		flushThreshold: flushThreshold,
+		maxBufferSize:  maxBufferSize,
+	}
+}
+
+// Write buffers p. It never sends: zap calls it while holding the sink lock,
+// and sending from there deadlocks as soon as anything logs during the send.
+func (f *Forwarder) Write(p []byte) (int, error) {
 	f.mu.Lock()
-	since := time.Since(f.lastSync)
-	nn, err := f.buffer.Write(p)
-	bufferLen := f.buffer.Len()
+	if f.buffer.Len()+len(p) > f.maxBufferSize {
+		f.droppedBytes += len(p)
+		f.mu.Unlock()
+		f.requestFlush()
+		return len(p), nil
+	}
+	_, _ = f.buffer.Write(p)
+	full := f.buffer.Len() >= f.flushThreshold
 	f.mu.Unlock()
-	if err != nil {
-		return nn, err
+	if full {
+		f.requestFlush()
 	}
-	if since > time.Minute || bufferLen > bufferSyncTrigger {
-		//	return nn, f.Sync()
-	}
-	return nn, nil
+	return len(p), nil
 }
 
+// Sync sends the buffered logs, zap calls it on Logger.Sync() and before panic/fatal exits.
+// It waits for an in-flight send, and doesn't depend on the forwarder context.
 func (f *Forwarder) Sync() error {
-	ctx, cancel := context.WithTimeout(f.ctx, time.Second*45)
+	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
 	defer cancel()
-	var zb bytes.Buffer
-	w, err := zlib.NewWriterLevel(&zb, zlib.BestCompression)
-	if err != nil {
-		return err
-	}
-
-	f.mu.Lock()
-	data := make([]byte, f.buffer.Len())
-	copy(data, f.buffer.Bytes())
-	f.mu.Unlock()
-
-	_, err = w.Write(data)
-	if err != nil {
-		return err
-	}
-
-	err = w.Close()
-	if err != nil {
-		return err
-	}
-	err = f.c.SendLogs(ctx, &zb)
-	if err != nil {
-		return err
-	}
-	f.mu.Lock()
-	f.buffer.Reset()
-	f.lastSync = time.Now()
-	f.mu.Unlock()
-	return nil
+	return f.flush(ctx)
 }
 
 func (f *Forwarder) Close() error {
 	return f.Sync()
 }
 
-func NewDatadogForwarder(ctx context.Context, c *datadog.Client) func(*url.URL) (zap.Sink, error) {
-	return func(_ *url.URL) (zap.Sink, error) {
-		return &Forwarder{
-			mu:       &sync.Mutex{},
-			buffer:   bytes.NewBuffer(make([]byte, 0, bufferSize)),
-			c:        c,
-			lastSync: time.Now(),
-			ctx:      ctx,
-		}, nil
+func (f *Forwarder) requestFlush() {
+	select {
+	case f.flushC <- struct{}{}:
+	default:
 	}
+}
+
+func (f *Forwarder) run() {
+	ticker := time.NewTicker(f.flushInterval)
+	defer ticker.Stop()
+	backoff := false
+	for {
+		// after a failed send, only retry on the next tick:
+		// the early flush requests would retry as fast as logs are written
+		flushC := f.flushC
+		if backoff {
+			flushC = nil
+		}
+		select {
+		case <-f.ctx.Done():
+			return
+		case <-ticker.C:
+		case <-flushC:
+		}
+		ctx, cancel := context.WithTimeout(f.ctx, sendTimeout)
+		err := f.flush(ctx)
+		cancel()
+		backoff = err != nil
+		if err != nil {
+			if f.ctx.Err() == nil {
+				zap.L().Error("failed to forward logs to Datadog, retrying on the next interval",
+					zap.Error(err), zap.Duration("interval", f.flushInterval))
+			}
+			continue
+		}
+		f.mu.Lock()
+		dropped := f.droppedBytes
+		f.droppedBytes = 0
+		f.mu.Unlock()
+		if dropped > 0 {
+			zap.L().Warn("dropped logs while the buffer to Datadog was full", zap.Int("droppedBytes", dropped))
+		}
+	}
+}
+
+// flush sends the buffered logs. On failure they are buffered again, before the newer ones,
+// unless that exceeds the maximum buffer size: then they are dropped.
+func (f *Forwarder) flush(ctx context.Context) error {
+	f.sendMu.Lock()
+	defer f.sendMu.Unlock()
+
+	f.mu.Lock()
+	if f.buffer.Len() == 0 {
+		f.mu.Unlock()
+		return nil
+	}
+	batch := f.buffer.Bytes()
+	f.buffer = &bytes.Buffer{}
+	f.mu.Unlock()
+
+	err := f.send(ctx, batch)
+	if err == nil {
+		return nil
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(batch)+f.buffer.Len() > f.maxBufferSize {
+		f.droppedBytes += len(batch)
+		return err
+	}
+	requeued := bytes.NewBuffer(make([]byte, 0, len(batch)+f.buffer.Len()))
+	_, _ = requeued.Write(batch)
+	_, _ = requeued.Write(f.buffer.Bytes())
+	f.buffer = requeued
+	return err
+}
+
+func (f *Forwarder) send(ctx context.Context, batch []byte) error {
+	var zb bytes.Buffer
+	w, err := zlib.NewWriterLevel(&zb, zlib.BestCompression)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(batch)
+	if err != nil {
+		return err
+	}
+	err = w.Close()
+	if err != nil {
+		return err
+	}
+	return f.sender.SendLogs(ctx, &zb)
 }

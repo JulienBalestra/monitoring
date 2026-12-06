@@ -5,6 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"github.com/JulienBalestra/monitoring/pkg/collector"
+	"github.com/JulienBalestra/monitoring/pkg/datadog"
+	"github.com/JulienBalestra/monitoring/pkg/tagger"
 
 	"github.com/matttproud/golang_protobuf_extensions/v2/pbutil"
 	dto "github.com/prometheus/client_model/go"
@@ -79,4 +84,19 @@ func TestGetMetricsFamilyProtobuf(t *testing.T) {
 	got, err := newTestCollector(srv.Client()).getMetricsFamily(req)
 	require.NoError(t, err)
 	assertGoroutines(t, got)
+}
+
+func TestNewDefaultPrometheusExporter(t *testing.T) {
+	conf := &collector.Config{
+		MetricsClient: datadog.NewClient(&datadog.Config{}),
+		Tagger:        tagger.NewTagger(),
+		Options:       map[string]string{OptionURL: "http://127.0.0.1:9090/metrics"},
+	}
+	c := NewDefaultPrometheusExporter(conf).(*Collector)
+	assert.Equal(t, time.Second*30, conf.CollectInterval)
+	assert.Equal(t, time.Second*30, c.client.Timeout)
+	assert.Equal(t, []string{"collector:" + CollectorName}, conf.Tags)
+	assert.Equal(t, DestinationGoroutinesMetrics, conf.Options[SourceGoRoutinesMetrics])
+	assert.Equal(t, DestinationGoMemstatsHeapMetrics, conf.Options[SourceGoMemstatsHeapMetrics])
+	assert.Equal(t, 2, c.wantedMetrics)
 }

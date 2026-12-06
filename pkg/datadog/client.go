@@ -40,6 +40,10 @@ const (
 
 	MinimalSendInterval = time.Second * 5
 	DefaultSendInterval = time.Second * 60
+
+	hostTagsTimeout  = time.Second * 5
+	hostTagsRefresh  = time.Hour
+	hostTagsMinRetry = time.Minute
 )
 
 type Config struct {
@@ -74,6 +78,8 @@ type Client struct {
 	httpClient                      *http.Client
 	seriesURL, hostTagsURL, logsURL string
 
+	hostTagsRefresh, hostTagsMinRetry time.Duration
+
 	ChanSeries chan metrics.Series
 	Stats      *ClientMetrics
 }
@@ -91,7 +97,7 @@ func NewClient(conf *Config) *Client {
 	if conf.ClientMetrics == nil {
 		clientMetrics = &ClientMetrics{}
 	}
-	if conf.SendInterval <= MinimalSendInterval {
+	if conf.SendInterval < MinimalSendInterval {
 		conf.SendInterval = DefaultSendInterval
 	}
 	return &Client{
@@ -104,6 +110,9 @@ func NewClient(conf *Config) *Client {
 			"?hostname=" + conf.Host,
 		ChanSeries: make(chan metrics.Series, conf.ChanSize),
 
+		hostTagsRefresh:  hostTagsRefresh,
+		hostTagsMinRetry: hostTagsMinRetry,
+
 		Stats: clientMetrics,
 	}
 }
@@ -115,6 +124,27 @@ type Payload struct {
 type HostTags struct {
 	Host string   `json:"host"`
 	Tags []string `json:"tags"`
+}
+
+// statusError is an API answer with an error status code.
+type statusError struct {
+	statusCode int
+	msg        string
+}
+
+func (e *statusError) Error() string { return e.msg }
+
+// isPermanent reports whether retrying the request can't fix err: a bad request, or invalid keys.
+func isPermanent(err error) bool {
+	var s *statusError
+	if !errors.As(err, &s) {
+		return false
+	}
+	switch s.statusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	}
+	return false
 }
 
 func (c *Client) UpdateHostTags(ctx context.Context, tags []string) error {
@@ -157,15 +187,19 @@ func (c *Client) UpdateHostTags(ctx context.Context, tags []string) error {
 		return err
 	}
 	_ = resp.Body.Close()
+	statusErr := &statusError{statusCode: resp.StatusCode}
 	apiKey, err := hideKey(c.conf.DatadogAPIKey)
 	if err != nil {
-		return fmt.Errorf("failed to send logs status code: %d: %v %s %q", resp.StatusCode, err, string(bodyBytes), tags)
+		statusErr.msg = fmt.Sprintf("failed to update host tags status code: %d: %v %s %q", resp.StatusCode, err, string(bodyBytes), tags)
+		return statusErr
 	}
 	appKey, err := hideKey(c.conf.DatadogAPPKey)
 	if err != nil {
-		return fmt.Errorf("failed to send logs status code: %d: %v %s %q", resp.StatusCode, err, string(bodyBytes), tags)
+		statusErr.msg = fmt.Sprintf("failed to update host tags status code: %d: %v %s %q", resp.StatusCode, err, string(bodyBytes), tags)
+		return statusErr
 	}
-	return fmt.Errorf("failed to send logs status code: %d APP=%q API=%q %s %q", resp.StatusCode, appKey, apiKey, string(bodyBytes), tags)
+	statusErr.msg = fmt.Sprintf("failed to update host tags status code: %d APP=%q API=%q %s %q", resp.StatusCode, appKey, apiKey, string(bodyBytes), tags)
+	return statusErr
 }
 
 func (c *Client) Run(ctx context.Context) {
@@ -176,29 +210,23 @@ func (c *Client) Run(ctx context.Context) {
 	seriesTicker := time.NewTicker(c.conf.SendInterval)
 	defer seriesTicker.Stop()
 
-	// TODO fix this
-	//hostTicker := time.NewTicker(time.Hour)
-	//defer hostTicker.Stop()
+	// the host tags are updated in the background, once the host exists in Datadog: after the first series
+	seriesSent := make(chan struct{})
+	seriesSignaled := len(c.conf.HostTags) == 0
+	if !seriesSignaled {
+		hostTagsWaitGroup := &sync.WaitGroup{}
+		defer hostTagsWaitGroup.Wait()
+		hostTagsWaitGroup.Add(1)
+		go func() {
+			c.runHostTags(ctx, seriesSent)
+			hostTagsWaitGroup.Done()
+		}()
+	}
 
 	zap.L().Info("sending metrics periodically", zap.Duration("sendInterval", c.conf.SendInterval))
 
 	for {
 		select {
-		/*
-			case <-hostTicker.C:
-				zctx := zap.L().With(
-					zap.Strings("hostTags", c.conf.HostTags),
-				)
-				ctxTimeout, cancel := context.WithTimeout(ctx, timeout)
-				err := c.UpdateHostTags(ctxTimeout, c.conf.HostTags)
-				cancel()
-				if err != nil {
-					zctx.Error("failed to update host tags", zap.Error(err))
-					continue
-				}
-				zctx.Info("successfully updated host tags")
-		*/
-
 		case <-ctx.Done():
 			storeLen := store.Len()
 			if storeLen > 0 {
@@ -240,6 +268,10 @@ func (c *Client) Run(ctx context.Context) {
 			if err == nil {
 				zctx.Info("successfully sent series")
 				store.Reset()
+				if !seriesSignaled {
+					close(seriesSent)
+					seriesSignaled = true
+				}
 				continue
 			}
 			c.Stats.Lock()
@@ -252,6 +284,47 @@ func (c *Client) Run(ctx context.Context) {
 				zap.Int("garbageCollected", gc),
 				zap.Float64("garbageCollectionThreshold", gcThreshold),
 			)
+		}
+	}
+}
+
+// runHostTags updates the host tags once seriesSent is closed, then every hostTagsRefresh, until ctx is done.
+// A failed update is retried with an exponential backoff, from hostTagsMinRetry up to hostTagsRefresh.
+// A failure that a retry can't fix (bad request, invalid keys) stops the updates.
+func (c *Client) runHostTags(ctx context.Context, seriesSent <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-seriesSent:
+	}
+	zctx := zap.L().With(zap.Strings("hostTags", c.conf.HostTags))
+	retry := c.hostTagsMinRetry
+	for {
+		ctxTimeout, cancel := context.WithTimeout(ctx, hostTagsTimeout)
+		err := c.UpdateHostTags(ctxTimeout, c.conf.HostTags)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		next := c.hostTagsRefresh
+		switch {
+		case err == nil:
+			zctx.Info("successfully updated host tags", zap.Duration("next", next))
+			retry = c.hostTagsMinRetry
+		case isPermanent(err):
+			zctx.Error("failed to update host tags, giving up: check the APP key and the tags", zap.Error(err))
+			return
+		default:
+			next = retry
+			zctx.Error("failed to update host tags", zap.Error(err), zap.Duration("retryIn", next))
+			retry = min(retry*2, c.hostTagsRefresh)
+		}
+		timer := time.NewTimer(next)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 	}
 }

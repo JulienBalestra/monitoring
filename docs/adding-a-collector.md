@@ -19,7 +19,7 @@ pkg/collector/collectors/<category>/<name>/
 
 ### 2. Implement the Collector
 
-Use the `memory` collector as a minimal template for periodic collectors, or `dnsmasq/dnslogs` for daemon collectors.
+Use the `memory` collector as a minimal template for periodic collectors, or `dnsmasq/dnslogs` for daemon collectors. `memory` is Linux-only, see [Platform-Specific Collectors](#platform-specific-collectors).
 
 ```go
 package mymetric
@@ -75,7 +75,7 @@ func (c *MyMetric) Name() string {
 }
 
 func (c *MyMetric) Tags() []string {
-    return append(c.conf.Tagger.GetUnstable(c.conf.Host), c.conf.Tags...)
+    return collector.HostTags(c.conf)
 }
 
 func (c *MyMetric) SubmittedSeries() float64 {
@@ -95,11 +95,18 @@ func (c *MyMetric) Collect(ctx context.Context) error {
         Time:  now,
         Host:  c.conf.Host,
         Tags:  tags,
-    }, c.conf.CollectInterval*3)
+    }, c.conf.CollectInterval*2)
 
     return nil
 }
 ```
+
+#### Platform-Specific Collectors
+
+The binary must build on every platform: `make build` is used on macOS, and CI cross-builds for Linux. A collector that needs Linux-only APIs (e.g. `syscall.Sysinfo`) is split in two files, like `load`, `memory` and `uptime`:
+
+- `<name>.go` starts with `//go:build linux` and holds the real implementation.
+- `<name>_other.go` starts with `//go:build !linux`. It declares the same `CollectorName`, constructor, defaults and methods, and its `Collect()` returns an error such as `fmt.Errorf("memory collector is not supported on this platform")`.
 
 ### 3. Register in the Catalog
 
@@ -118,6 +125,8 @@ func CollectorCatalog() map[string]func(*collector.Config) collector.Collector {
 }
 ```
 
+`TestGenerateCollectorConfigFile` builds every registered collector with only `Tagger` and `MetricsClient` set (no `Host`, nil `Options`), so the constructor must not panic on that config. The test then rewrites `pkg/collector/catalog/fixtures/gen-collectors.yaml`, the file behind the root `config.yaml`, with the collector defaults. Run `make test` and commit the regenerated fixture.
+
 ### 4. Write Tests
 
 Add unit tests alongside your collector. See existing patterns:
@@ -129,6 +138,12 @@ Add unit tests alongside your collector. See existing patterns:
 go test -v -race ./pkg/collector/collectors/<category>/<name>/...
 ```
 
+Before pushing, run what CI runs:
+
+```bash
+make test vet lint verify-fmt verify-import
+```
+
 ### 5. Add to Config and Test
 
 Add your collector to a config YAML to test end-to-end:
@@ -138,7 +153,13 @@ collectors:
   - name: my-metric
     options:
       some-option: "custom-value"
+    tags:
+      - "env:dev"
 ```
+
+### 6. Document It
+
+Add a row to the quick reference table and a section to [docs/collectors.md](collectors.md): mode, default interval, platform, options, metrics and tags.
 
 ## Choosing the Right Metric Method
 
@@ -148,9 +169,9 @@ collectors:
 | `GaugeDeviation` | Value may be stable; skip unchanged values | memory usage, temperature |
 | `Count` | Monotonically increasing counter | bytes transferred, request counts |
 | `CountWithNegativeReset` | Counter that can reset to zero | WireGuard transfer bytes |
-| `Incr` | Incremental values per collection (accumulate then delta) | DNS queries from log lines |
+| `Incr` | Value already is a delta per collection (sent from the second call) | DNS queries from log lines |
 
-`GaugeDeviation` is the most commonly used method. Pass a `maxAge` (typically `collectInterval * 3`) to force-send even if unchanged.
+`GaugeDeviation` is the most commonly used method. Pass a `maxAge` (typically `c.conf.CollectInterval*2`) to force-send even if unchanged.
 
 ## Periodic vs Daemon Collectors
 
@@ -184,7 +205,7 @@ func (c *MyMetric) Collect(ctx context.Context) error {
 }
 ```
 
-Use daemon mode when you need to tail files, maintain persistent connections, or handle events.
+Use daemon mode when you need to tail files, maintain persistent connections, or handle events. Only return when the context is done: when a daemon's `Collect()` returns, even with a nil error, the whole process shuts down.
 
 ## Using the Tagger
 
@@ -228,6 +249,6 @@ This is a key architectural pattern:
 - [ ] `DefaultOptions()` - map of option keys to default values
 - [ ] `DefaultCollectInterval()` - sensible default duration
 - [ ] `DefaultTags()` - at minimum `[]string{"collector:" + CollectorName}`
-- [ ] `Tags()` - standard: `append(c.conf.Tagger.GetUnstable(c.conf.Host), c.conf.Tags...)`
+- [ ] `Tags()` - standard: `collector.HostTags(c.conf)`, the host's tagger tags plus the configured tags, with no spare capacity so `append(c.Tags(), ...)` in a loop is safe
 - [ ] `SubmittedSeries()` - return `c.measures.GetTotalSubmittedSeries()`
 - [ ] `Collect(ctx)` - the core collection logic

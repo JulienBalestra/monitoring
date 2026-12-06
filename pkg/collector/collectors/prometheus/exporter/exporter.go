@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/JulienBalestra/monitoring/pkg/collector"
@@ -54,6 +55,13 @@ func buildRenameFunction(n string) func(family *dto.MetricFamily) {
 	}
 }
 
+// NewDefaultPrometheusExporter applies the prometheus collector defaults, then builds it.
+// Collectors wrapping the exporter (coredns, etcd...) apply their own defaults and call NewPrometheusExporter.
+func NewDefaultPrometheusExporter(conf *collector.Config) collector.Collector {
+	collector.WithDefaults(&Collector{conf: conf})
+	return NewPrometheusExporter(conf)
+}
+
 func NewPrometheusExporter(conf *collector.Config) collector.Collector {
 	m := make(map[string][]func(*dto.MetricFamily))
 	for k, v := range conf.Options {
@@ -90,7 +98,7 @@ func (c *Collector) DefaultTags() []string {
 }
 
 func (c *Collector) Tags() []string {
-	return append(c.conf.Tagger.GetUnstable(c.conf.Host), c.conf.Tags...)
+	return collector.HostTags(c.conf)
 }
 
 func (c *Collector) DefaultOptions() map[string]string {
@@ -189,7 +197,8 @@ func (c *Collector) getTagsFromLabels(tags []string, labels []*dto.LabelPair) []
 		}
 		tags = append(tags, *elt.Name+":"+*elt.Value)
 	}
-	return tags
+	// the quantile: and le: tags are appended to the result in a loop, they must not share a backing array
+	return slices.Clip(tags)
 }
 
 func (c *Collector) Collect(ctx context.Context) error {

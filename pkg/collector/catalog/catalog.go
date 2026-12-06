@@ -61,7 +61,7 @@ func CollectorCatalog() map[string]func(*collector.Config) collector.Collector {
 		wireguard.CollectorName:      wireguard.NewWireguard,
 		uptime.CollectorName:         uptime.NewUptime,
 		golang.CollectorName:         golang.NewGolang,
-		exporter.CollectorName:       exporter.NewPrometheusExporter,
+		exporter.CollectorName:       exporter.NewDefaultPrometheusExporter,
 		coredns.CollectorName:        coredns.NewCoredns,
 		google_home.CollectorName:    google_home.NewGoogleHome,
 		http_collector.CollectorName: http_collector.NewHTTP,

@@ -84,5 +84,7 @@ until /tmp/mnt/sda1/monitoring.sh;do sleep 1;done
 ## build
 
 ```shell script
-make arm && scp monitoring-arm root@192.168.1.1:/tmp/mnt/sda1/monitoring
+make arm && scp bin/monitoring-linux-arm root@192.168.1.1:/tmp/mnt/sda1/monitoring
 ```
+
+See [docs/deployment.md](../../../docs/deployment.md#dd-wrt-router) for the files to copy next to the binary.

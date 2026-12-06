@@ -31,16 +31,16 @@ The Datadog API format, produced from samples:
 type Series struct {
     Metric   string      `json:"metric"`
     Points   [][]float64 `json:"points"`     // [[timestamp, value], ...]
-    Type     string      `json:"type"`       // "gauge" or "count"
-    Interval float64     `json:"interval"`   // seconds (count only)
+    Type     string      `json:"type,omitempty"`     // "gauge" or "count"
+    Interval float64     `json:"interval,omitempty"` // seconds (count only)
     Host     string      `json:"host"`
-    Tags     []string    `json:"tags"`
+    Tags     []string    `json:"tags,omitempty"`
 }
 ```
 
 ## Measures
 
-Each collector creates a `Measures` instance to submit metrics. Measures handles deduplication, delta computation, and series submission to the channel.
+Each collector creates a `Measures` instance with `NewMeasures(ch)` (or `NewMeasuresWithMaxAge(ch, maxAge)`) to submit metrics. Measures handles deduplication, delta computation, and series submission to the channel. It is not goroutine-safe: use one instance per goroutine. Sending blocks until the Datadog client reads the channel.
 
 ### Methods
 
@@ -58,9 +58,11 @@ This is the most commonly used method. It reduces series volume by skipping unch
 
 #### `Count(sample)`
 
-Computes the delta between the current and previous sample (by hash). Only sends if the delta is positive. Returns an error on negative deltas (counter should not go backwards).
-
-First call stores the sample without sending (needs two data points to compute a delta).
+Computes the delta between the current and previous sample (by hash). Only sends if the delta is positive:
+- First call stores the sample without sending (needs two data points to compute a delta).
+- Zero delta: the stored sample is updated, nothing is sent.
+- Negative delta: returns an error and keeps the old stored sample, so it keeps erroring until the value goes back above it.
+- Interval ≤ 0 (same or older timestamp): returns an error.
 
 #### `CountWithNegativeReset(sample)`
 
@@ -68,11 +70,15 @@ Like `Count`, but silently resets on negative deltas instead of returning an err
 
 #### `Incr(sample)`
 
-Accumulates the value on top of the previous sample, then computes a delta. Used for counters that report incremental values per collection (e.g., DNS query counts parsed from log lines).
+For values that are already a delta per collection (e.g., DNS query counts parsed since the last collection). From the second call on, sends `Value` as a count over the interval since the previous call. The first call only stores the sample, so its value is never sent. A zero value sends nothing.
 
 #### `Purge()`
 
-Removes stale entries from counter and deviation maps older than `maxAge` (default 12 hours). Should be called periodically by long-running collectors to prevent unbounded memory growth.
+Removes the counter and deviation entries older than `maxAge` (default 12 hours) and returns how many were removed, as `(counts, deviations float64)`. It does nothing until `maxAge` has passed since the last purge, so it is cheap to call on every collection. Long-running collectors should call it to prevent unbounded memory growth.
+
+#### `Delete(sample)` / `GetTotalSubmittedSeries()`
+
+`Delete` forgets the counter and deviation state of a sample. `GetTotalSubmittedSeries` returns the number of series sent so far, used by `SubmittedSeries()`.
 
 ## Sample Hashing
 
@@ -80,6 +86,8 @@ Samples are identified by an FNV hash of:
 - Metric name
 - Host
 - Sorted tags
+
+The strings are hashed back to back, without separator. `Hash()` sorts `Tags` in place, which reorders the caller's slice.
 
 This hash is used as the key for both counter tracking (previous values for delta computation) and deviation detection (previous values for change detection).
 
@@ -91,9 +99,10 @@ The `AggregationStore` lives in the Datadog client goroutine and batches series 
 
 1. Series arrive on `ChanSeries` from collectors
 2. `Aggregate()` merges series with matching FNV hash (metric + host + type + interval + tags) by appending their points
-3. On send-interval tick: all aggregated series are flushed via `SendSeries()`
-4. On success: store is reset (pre-allocated to 90% of previous size)
-5. On failure: garbage collection removes points older than 1 hour
+3. On send-interval tick: all aggregated series are flushed via `SendSeries()`, in one request
+4. On success: store is reset (pre-allocated to 90% of previous size). After the first success, a goroutine starts sending the host tags, if any, then refreshes them hourly.
+5. On failure: `SentSeriesErrors` is incremented and garbage collection removes points older than 1 hour
+6. On context cancellation: the pending series are flushed once, with a 5s timeout
 
 ### Garbage Collection
 
@@ -108,21 +117,32 @@ Series are sent to `https://api.datadoghq.com/api/v1/series` as:
 - **Headers**: `Content-Type: application/json`, `Content-Encoding: deflate`
 - **Authentication**: API key in query parameter
 
+The other endpoints:
+
+| Payload | Request |
+|---------|---------|
+| Logs | `POST https://http-intake.logs.datadoghq.com/v1/input/<API key>?hostname=<host>`, zlib-compressed `text/plain` (the caller compresses, see `pkg/datadog/forward/`) |
+| Host tags | `PUT https://api.datadoghq.com/api/v1/tags/hosts/<host>`, plain JSON, `DD-API-KEY` and `DD-APPLICATION-KEY` headers |
+
+All endpoints are on the US1 Datadog site (`datadoghq.com`). The HTTP client times out after 15s and skips TLS certificate verification (`InsecureSkipVerify`), because DD-WRT has no certificate authorities.
+
 ## Self-Instrumentation
 
 ### Per-Collector Meta-Metrics (every 5 minutes)
 
+Periodic collectors only. The values are 5-minute deltas, so the first ones arrive about 10 minutes after start. The tags also include the tags the tagger holds for the hostname.
+
 | Metric | Type | Tags | Description |
 |--------|------|------|-------------|
-| `collector.series` | count | `collector:<name>` | Total series submitted |
+| `collector.series` | count | `collector:<name>` | Series submitted |
 | `collector.collections` | count | `collector:<name>`, `success:true/false` | Collection attempts |
 
 ### Datadog Client Lifecycle
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `client.up` | gauge | Sent once on startup (value: 1) |
-| `client.shutdown` | gauge | Sent on graceful shutdown (value: 1) |
+| `client.up` | gauge | Sent once on startup through the channel (value: 1), tagged `commit:<sha>` |
+| `client.shutdown` | gauge | Sent synchronously on graceful shutdown (value: 1) |
 
 ### Datadog Client Stats (via datadog-client collector)
 
@@ -130,7 +150,7 @@ Series are sent to `https://api.datadoghq.com/api/v1/series` as:
 |--------|------|-------------|
 | `client.sent.metrics.bytes` | count | Compressed bytes sent to Datadog |
 | `client.sent.metrics.series` | count | Number of series sent |
-| `client.metrics.errors` | count | Send failures |
+| `client.metrics.errors` | count | Failed periodic flushes of the client's `Run` loop |
 | `client.metrics.store.aggregations` | count | Series merged in aggregation store |
 | `client.sent.logs.bytes` | count | Log bytes sent to Datadog |
 | `client.logs.errors` | count | Log send failures |
