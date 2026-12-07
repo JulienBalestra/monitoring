@@ -25,6 +25,8 @@ const (
 
 	optionLogFacilityKey = "log-facility-file"
 
+	localhostIP = "127.0.0.1"
+
 	defaultPollInterval = time.Second
 	// after this many polls without new lines, check if the file was rotated
 	defaultStalePolls = 30
@@ -182,8 +184,9 @@ func (c *Collector) Collect(ctx context.Context) error {
 		}
 	}()
 
-	// 127.0.0.1 can do dns query
-	c.conf.Tagger.Update("127.0.0.1", tagger.NewTagUnsafe(exported.LeaseKey, "localhost"))
+	// 127.0.0.1 can do dns query: updated at each tick, the tagger purges the entities left alone
+	localhost := tagger.NewTagUnsafe(exported.LeaseKey, "localhost")
+	c.conf.Tagger.Update(localhostIP, localhost)
 	c.startTailing = c.now()
 	queries := make(map[string]*dnsQuery)
 	samples := make(map[uint64]*metrics.Sample)
@@ -202,6 +205,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 			return nil
 
 		case <-ticker.C:
+			c.conf.Tagger.Update(localhostIP, localhost)
 			if len(queries) == 0 {
 				continue
 			}

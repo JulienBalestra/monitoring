@@ -22,6 +22,10 @@ import (
 // unbuffered, each series is a goroutine handoff, and the collectors block while the client sends a payload.
 const DefaultChanSize = 1024
 
+// taggerPurgeInterval is the period of the tagger purges: with tagger.DefaultMaxAge,
+// an entity idle for about 12h is removed, give or take this period.
+const taggerPurgeInterval = time.Hour
+
 func NewDefaultConfig() *Config {
 	return &Config{
 		DatadogClientConfig: &datadog.Config{
@@ -118,6 +122,13 @@ func (m *Monitoring) Start(ctx context.Context) error {
 	zap.L().With(zap.Int("pid", os.Getpid())).Info("starting monitoring")
 	runCtx, runCancel := context.WithCancel(ctx)
 
+	taggerWaitGroup := &sync.WaitGroup{}
+	taggerWaitGroup.Add(1)
+	go func() {
+		m.purgeTagger(runCtx)
+		taggerWaitGroup.Done()
+	}()
+
 	datadogClientContext, datadogClientCancel := context.WithCancel(context.TODO())
 	datadogClientWaitGroup := &sync.WaitGroup{}
 	datadogClientWaitGroup.Add(1)
@@ -183,6 +194,7 @@ func (m *Monitoring) Start(ctx context.Context) error {
 		zap.L().With(zap.Int("pid", os.Getpid())).Error("failed to run collection", zap.Error(err))
 	}
 	runCancel()
+	taggerWaitGroup.Wait()
 
 	ctxShutdown, shutdownCancel := context.WithTimeout(context.Background(), time.Second*5)
 	_ = m.datadogClient.MetricClientShutdown(ctxShutdown, m.conf.Hostname, tags...)
@@ -194,4 +206,20 @@ func (m *Monitoring) Start(ctx context.Context) error {
 	datadogClientWaitGroup.Wait()
 	zap.L().Info("end of monitoring")
 	return err
+}
+
+// purgeTagger removes the idle entities of the tagger every taggerPurgeInterval, until ctx is done:
+// on a router, devices come and go, and each IP, MAC or DNS client would stay in memory forever.
+func (m *Monitoring) purgeTagger(ctx context.Context) {
+	ticker := time.NewTicker(taggerPurgeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			purged := m.Tagger.Purge(tagger.DefaultMaxAge)
+			zap.L().Debug("purged the tagger", zap.Int("entities", purged), zap.Duration("maxAge", tagger.DefaultMaxAge))
+		}
+	}
 }

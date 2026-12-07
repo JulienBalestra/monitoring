@@ -179,6 +179,13 @@ m.Gauge(&metrics.Sample{
 })
 ```
 
+The tagger keeps every entity until it is purged. When entities come and go, like the devices of a network, call `Purge` periodically: it removes the entities neither written nor read for longer than the given age.
+
+```go
+// every hour, remove the entities idle for about 12h
+t.Purge(tagger.DefaultMaxAge)
+```
+
 ## Forwarding Logs
 
 `forward.NewDatadogForwarder` returns a zap sink that sends the logs to the Datadog Logs API through the client (any `forward.LogsSender` works):

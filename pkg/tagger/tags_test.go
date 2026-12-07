@@ -5,7 +5,9 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -607,4 +609,67 @@ func TestStats(t *testing.T) {
 	tagger.Add("a", NewTagUnsafe("device", "br0"), NewTagUnsafe("lease", "z"))
 	tagger.Update("a", NewTagUnsafe("lease", "w"))
 	assert.Equal(t, []string{"lease:w", "mac:m", "device:br0"}, tagger.GetUnstable("a"))
+}
+
+// elapse moves the clock of the tagger d forward, for the next Purge.
+func elapse(t *Tagger, d time.Duration) {
+	t.start = t.start.Add(-d)
+}
+
+func TestPurge(t *testing.T) {
+	tagger := NewTagger()
+	lease := NewTagUnsafe("lease", "laptop")
+	tagger.Update("written", lease)
+	tagger.Update("read", lease)
+	tagger.Update("idle", lease)
+	tagger.Add("added", lease)
+
+	elapse(tagger, 30*time.Minute)
+	assert.Zero(t, tagger.Purge(time.Hour))
+
+	tagger.Update("written", lease)
+	_ = tagger.GetUnstableWithDefault("read", lease)
+	tagger.Replace("added", lease)
+	_ = tagger.GetUnstable("missing")
+
+	elapse(tagger, 50*time.Minute)
+	assert.Equal(t, 1, tagger.Purge(time.Hour))
+	assert.Empty(t, tagger.GetUnstable("idle"))
+	entities, _, _ := tagger.Stats()
+	assert.Equal(t, 3., entities)
+
+	// Stats doesn't keep entities
+	entities, _, _ = tagger.Stats()
+	assert.Equal(t, 3., entities)
+	elapse(tagger, 2*time.Hour)
+	assert.Equal(t, 3, tagger.Purge(time.Hour))
+	entities, keys, tags := tagger.Stats()
+	assert.Zero(t, entities+keys+tags)
+
+	// a purged entity comes back with its next update
+	tagger.Update("idle", lease)
+	assert.Equal(t, []string{"lease:laptop"}, tagger.Get("idle"))
+}
+
+func TestPurgeConcurrently(t *testing.T) {
+	tagger := NewTagger()
+	lease := NewTagUnsafe("lease", "laptop")
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			name := strconv.Itoa(i)
+			for range 1000 {
+				tagger.Update(name, lease)
+				_ = tagger.GetUnstable(name)
+				_ = tagger.GetIndexed(name)
+			}
+		}()
+	}
+	for range 100 {
+		elapse(tagger, time.Second)
+		tagger.Purge(0)
+	}
+	wg.Wait()
 }

@@ -62,6 +62,7 @@ The monitoring application is a single-binary daemon that runs multiple metric c
    - Creates the tagger.
 4. **`monitoring.Start()`**:
    - Launches the Datadog client goroutine (`client.Run()`).
+   - Launches the tagger purge goroutine: every hour, `Tagger.Purge(tagger.DefaultMaxAge)` removes the entities idle for about 12h.
    - Logs a warning for each config entry that matches no registered collector.
    - Starts each configured collector instance in its own goroutine via `collector.RunCollection()`.
    - Sends a `client.up` metric, tagged with `commit:<sha>` and the tags the tagger holds for the hostname.
@@ -119,10 +120,10 @@ The application registers OS signal handlers via `signals.NotifySignals()` from 
 
 ## Tagger System
 
-The tagger (`pkg/tagger/`) provides dynamic tag enrichment across collectors. It stores tags in a three-level hierarchy:
+The tagger (`pkg/tagger/`) provides dynamic tag enrichment across collectors. Each entity holds a short list of `key:value` tags, with one value per key, or several with `Add`:
 
 ```
-entity -> tagKey -> tagValue -> "key:value"
+entity -> ["key:value", ...]
 ```
 
 Operations:
@@ -133,6 +134,7 @@ Operations:
 - **GetWithDefault / GetUnstableWithDefault** - Retrieve tags with fallback defaults for missing keys
 - **GetIndexed** - Retrieve tags as a set
 - **Stats / Print** - Count entities, keys and tags / print the whole store
+- **Purge** - Remove the entities neither written nor read for longer than a max age. The daemon purges every hour with `DefaultMaxAge` (12h), so the IPs, MACs and DNS clients of departed devices don't stay in memory forever. Without calls to `Purge`, entities are kept forever.
 
 Tags are built with `NewTag(key, value)` (validated), `NewTagUnsafe(key, value)` or `CreateTags("key:value", ...)`.
 
@@ -155,7 +157,7 @@ Cross-collector enrichment example:
 | `pkg/datadog/` | HTTP client for Datadog API (series, logs, host tags) |
 | `pkg/datadog/forward/` | Zap log sink that forwards logs to Datadog |
 | `pkg/datadog/example/` | Example program using the Datadog client as a library (built in CI) |
-| `pkg/tagger/` | Dynamic tag store with entity/key/value hierarchy |
+| `pkg/tagger/` | Dynamic tag store: the key:value tags of each entity |
 | `pkg/conntrack/` | Linux `/proc/net/ip_conntrack` parser |
 | `pkg/macvendor/` | MAC address vendor lookup (generated database) |
 | `pkg/macvendor/main/` | Generator of the MAC vendor database (`make generate`) |

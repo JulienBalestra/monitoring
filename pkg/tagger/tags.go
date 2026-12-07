@@ -7,11 +7,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const (
 	MissingTagValue = "unknown"
 	keyValueJoin    = ":"
+
+	// DefaultMaxAge is the idle time after which Purge removes an entity in the monitoring daemon.
+	DefaultMaxAge = time.Hour * 12
 )
 
 // Tag should be created with CreateTags/NewTag to be safe
@@ -82,6 +87,8 @@ type (
 // a map per key cost about 1.3KB per entity.
 type entityTags struct {
 	tags []entry
+	// seen is the clock of the tagger when the entity was last written or read, for Purge
+	seen atomic.Int64
 }
 
 // entry is a tag of an entity: a key can have several entries, one per value, with Add.
@@ -147,23 +154,61 @@ type Tagger struct {
 	store tagStore
 
 	mu *sync.RWMutex
+
+	// start is the monotonic origin of clock: the wall clock jumps when a router syncs it with NTP
+	start time.Time
+	// clock is the number of seconds since start, advanced by Purge only:
+	// the reads mark their entity without reading the time
+	clock atomic.Int64
 }
 
 func NewTagger() *Tagger {
 	return &Tagger{
 		store: make(tagStore),
 		mu:    &sync.RWMutex{},
+		start: time.Now(),
 	}
 }
 
-// getOrCreate returns the entity, created with room for n tags if missing, with t.mu locked.
+// touch marks e as seen now, with t.mu read or write locked.
+func (t *Tagger) touch(e *entityTags) {
+	c := t.clock.Load()
+	// most entities are read many times between two purges: write the cache line once
+	if e.seen.Load() != c {
+		e.seen.Store(c)
+	}
+}
+
+// getOrCreate returns the entity, created with room for n tags if missing, marked as seen, with t.mu locked.
 func (t *Tagger) getOrCreate(name string, n int) *entityTags {
 	e := t.store[name]
 	if e == nil {
 		e = &entityTags{tags: make([]entry, 0, n)}
 		t.store[name] = e
 	}
+	t.touch(e)
 	return e
+}
+
+// Purge removes the entities neither written nor read for more than maxAge, and returns how many it removed.
+// Without Purge, the tagger keeps every entity it has been given: each IP, MAC or DNS client ever seen.
+// The idle time is measured with a clock that only Purge advances: called every period,
+// it removes an entity idle for maxAge, give or take a period.
+func (t *Tagger) Purge(maxAge time.Duration) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now := int64(time.Since(t.start) / time.Second)
+	t.clock.Store(now)
+	maxAgeSeconds := int64(maxAge / time.Second)
+	purged := 0
+	for name, e := range t.store {
+		if now-e.seen.Load() > maxAgeSeconds {
+			delete(t.store, name)
+			purged++
+		}
+	}
+	return purged
 }
 
 func (t *Tagger) Add(entity string, tags ...*Tag) {
@@ -208,12 +253,13 @@ func (t *Tagger) GetWithDefault(entity string, defaultTags ...*Tag) []string {
 	return tags
 }
 
-// entries returns the tags of the entity, nil if it's missing, with t.mu read locked.
+// entries returns the tags of the entity, nil if it's missing, and marks it as seen, with t.mu read locked.
 func (t *Tagger) entries(entity string) []entry {
 	e := t.store[entity]
 	if e == nil {
 		return nil
 	}
+	t.touch(e)
 	return e.tags
 }
 
