@@ -2,10 +2,12 @@ package metrics
 
 import (
 	"sort"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -258,4 +260,58 @@ func TestAggregateKeepsTheSenderSeries(t *testing.T) {
 	assert.Equal(t, 1, st.GarbageCollect(DatadogMetricsMaxAge()))
 	assert.Equal(t, [][2]float64{{old, 1}, {now, 2}}, points, "no compaction in place")
 	assert.Equal(t, [][2]float64{{now, 2}, {now + 1, 3}}, st.Series()[0].Points)
+}
+
+// After a garbage collection, the series moved in the store are still found by Aggregate.
+func TestAggregateAfterGarbageCollect(t *testing.T) {
+	st := NewAggregationStore()
+	series := func(metric string, ts float64) *Series {
+		return &Series{Metric: metric, Points: [][2]float64{{ts, 1}}, Type: TypeGauge, Host: "host"}
+	}
+	st.Aggregate(series("old", 1), series("kept", 10), series("mixed", 1), series("older", 2))
+	st.Aggregate(series("mixed", 20))
+	assert.Equal(t, 3, st.GarbageCollect(5))
+	require.Equal(t, 2, st.Len())
+
+	assert.Equal(t, 2, st.Aggregate(series("kept", 30), series("mixed", 30)))
+	assert.Equal(t, 0, st.Aggregate(series("old", 30)))
+	got := st.Series()
+	require.Len(t, got, 3)
+	assert.Equal(t, "kept", got[0].Metric)
+	assert.Equal(t, [][2]float64{{10, 1}, {30, 1}}, got[0].Points)
+	assert.Equal(t, "mixed", got[1].Metric)
+	assert.Equal(t, [][2]float64{{20, 1}, {30, 1}}, got[1].Points)
+	assert.Equal(t, "old", got[2].Metric)
+	assert.Equal(t, [][2]float64{{30, 1}}, got[2].Points)
+}
+
+func TestAggregationStoreReset(t *testing.T) {
+	st := NewAggregationStore()
+	aggregate := func(n int) {
+		for i := range n {
+			st.Aggregate(&Series{Metric: "m", Points: [][2]float64{{1, 1}}, Host: "host", Tags: []string{"i:" + strconv.Itoa(i)}})
+		}
+	}
+	aggregate(500)
+	payload := st.AppendSeries(nil)
+	st.Reset()
+	assert.Zero(t, st.Len())
+	assert.Empty(t, st.Series())
+	// the copy taken before the reset is intact
+	require.Len(t, payload, 500)
+	assert.Equal(t, [][2]float64{{1, 1}}, payload[499].Points)
+	// the store keeps its memory for a similar interval
+	aggregate(400)
+	assert.Equal(t, 400, st.Len())
+	capacity := cap(st.series)
+	st.Reset()
+	assert.Equal(t, capacity, cap(st.series))
+	// and releases it after a smaller one
+	aggregate(10)
+	st.Reset()
+	assert.Less(t, cap(st.series), capacity)
+	aggregate(10)
+	assert.Equal(t, 10, st.Len())
+	assert.Equal(t, 0, st.Aggregate(&Series{Metric: "m", Points: [][2]float64{{1, 1}}, Host: "host", Tags: []string{"i:10"}}))
+	assert.Equal(t, 1, st.Aggregate(&Series{Metric: "m", Points: [][2]float64{{2, 1}}, Host: "host", Tags: []string{"i:3"}}))
 }

@@ -241,6 +241,8 @@ func (c *Client) do(req *http.Request) error {
 // until ctx is done or ChanSeries is closed: then it sends the pending series and returns.
 func (c *Client) Run(ctx context.Context) {
 	store := metrics.NewAggregationStore()
+	// the series of each payload, reused from one send to the next
+	var payload []metrics.Series
 
 	seriesTicker := time.NewTicker(c.conf.SendInterval)
 	defer seriesTicker.Stop()
@@ -294,8 +296,10 @@ func (c *Client) Run(ctx context.Context) {
 				continue
 			}
 			ctxTimeout, cancel := context.WithTimeout(ctx, c.conf.SendInterval)
-			err := c.SendSeries(ctxTimeout, store.Series())
+			payload = store.AppendSeries(payload[:0])
+			err := c.SendSeries(ctxTimeout, payload)
 			cancel()
+			payload = releaseSeries(payload)
 			if err == nil {
 				zctx.Info("successfully sent series")
 				store.Reset()
@@ -317,6 +321,16 @@ func (c *Client) Run(ctx context.Context) {
 			)
 		}
 	}
+}
+
+// releaseSeries clears series, for its points and tags to be collected after the reset of the store.
+// It returns nil when series has much more room than it used, like after an outage, to release its memory.
+func releaseSeries(series []metrics.Series) []metrics.Series {
+	clear(series)
+	if cap(series) > 2*len(series)+64 {
+		return nil
+	}
+	return series[:0]
 }
 
 // sendPendingSeries sends the series of store before the end of Run, with a timeout of its own.

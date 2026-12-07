@@ -103,7 +103,7 @@ The `AggregationStore` lives in the Datadog client goroutine and batches series 
 1. Series arrive on `ChanSeries` from collectors
 2. Points with a NaN or infinite value are dropped: JSON can't encode them, and a single one would fail every send. `Aggregate()` merges series with matching FNV hash (metric + host + type + interval + tags) by appending their points. The store keeps its own copy of each series and never writes in the sender's `Points`
 3. On send-interval tick: all aggregated series are flushed via `SendSeries()`, in one request
-4. On success: store is reset (pre-allocated to 90% of previous size). After the first success, a goroutine starts sending the host tags, if any, then refreshes them hourly.
+4. On success: store is reset, keeping its memory for the next interval unless it held much more than it used, like after an outage. After the first success, a goroutine starts sending the host tags, if any, then refreshes them hourly.
 5. On failure: `SentSeriesErrors` is incremented and garbage collection removes points older than 1 hour
 6. On context cancellation: the series still buffered in `ChanSeries` are aggregated, then the pending series are flushed once, with a 5s timeout. Closing `ChanSeries` also ends `Run()`, after the same flush
 
