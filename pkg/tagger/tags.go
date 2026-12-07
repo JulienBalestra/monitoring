@@ -74,12 +74,74 @@ type (
 	tagKey   string
 	tagValue string
 
-	//             "key"      "value"  "key:value"
-	entityStore map[tagKey]map[tagValue]string
-
 	//          "host-a"
-	tagStore map[string]entityStore
+	tagStore map[string]*entityTags
 )
+
+// entityTags holds the tags of an entity in a short slice: most entities have a few keys with a single value,
+// a map per key cost about 1.3KB per entity.
+type entityTags struct {
+	tags []entry
+}
+
+// entry is a tag of an entity: a key can have several entries, one per value, with Add.
+type entry struct {
+	// key is the beginning of keyValue: the entry keeps a single string alive
+	key      tagKey
+	keyValue string
+}
+
+func newEntry(tag *Tag) entry {
+	return entry{
+		key:      tagKey(tag.keyValue[:len(tag.key)]),
+		keyValue: tag.keyValue,
+	}
+}
+
+func hasEntryKey(entries []entry, key tagKey) bool {
+	for i := range entries {
+		if entries[i].key == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *entityTags) add(tag *Tag) {
+	for i := range e.tags {
+		if e.tags[i].key == tag.key && e.tags[i].keyValue == tag.keyValue {
+			return
+		}
+	}
+	e.tags = append(e.tags, newEntry(tag))
+}
+
+// update sets the single value of the key of tag: the other values of the key are removed.
+func (e *entityTags) update(tag *Tag) {
+	i := 0
+	for i < len(e.tags) && e.tags[i].key != tag.key {
+		i++
+	}
+	if i == len(e.tags) {
+		e.tags = append(e.tags, newEntry(tag))
+		return
+	}
+	// collectors update the same tags at each collection: nothing changes, nothing allocates
+	if e.tags[i].keyValue != tag.keyValue {
+		e.tags[i] = newEntry(tag)
+	}
+	// the other values of the key, from Add
+	w := i + 1
+	for j := i + 1; j < len(e.tags); j++ {
+		if e.tags[j].key == tag.key {
+			continue
+		}
+		e.tags[w] = e.tags[j]
+		w++
+	}
+	clear(e.tags[w:])
+	e.tags = e.tags[:w]
+}
 
 type Tagger struct {
 	store tagStore
@@ -94,60 +156,43 @@ func NewTagger() *Tagger {
 	}
 }
 
+// getOrCreate returns the entity, created with room for n tags if missing, with t.mu locked.
+func (t *Tagger) getOrCreate(name string, n int) *entityTags {
+	e := t.store[name]
+	if e == nil {
+		e = &entityTags{tags: make([]entry, 0, n)}
+		t.store[name] = e
+	}
+	return e
+}
+
 func (t *Tagger) Add(entity string, tags ...*Tag) {
 	t.mu.Lock()
-	entityTags, hasEntity := t.store[entity]
-	if !hasEntity {
-		entityTags = make(entityStore, 1)
-	}
+	e := t.getOrCreate(entity, len(tags))
 	for _, tag := range tags {
-		if len(entityTags[tag.key]) > 0 {
-			entityTags[tag.key][tag.value] = tag.keyValue
-			continue
-		}
-		entityTags[tag.key] = map[tagValue]string{
-			tag.value: tag.keyValue,
-		}
+		e.add(tag)
 	}
-	t.store[entity] = entityTags
 	t.mu.Unlock()
 }
 
 // Update any existing tag key regardless of the value
 func (t *Tagger) Update(entity string, tags ...*Tag) {
 	t.mu.Lock()
-	entityTags, hasEntity := t.store[entity]
-	if !hasEntity {
-		entityTags = make(entityStore, 1)
-	}
+	e := t.getOrCreate(entity, len(tags))
 	for _, tag := range tags {
-		values := entityTags[tag.key]
-		if values == nil {
-			entityTags[tag.key] = map[tagValue]string{
-				tag.value: tag.keyValue,
-			}
-			continue
-		}
-		// collectors update the same tags at each collection: reuse the map instead of allocating one
-		if len(values) == 1 && values[tag.value] == tag.keyValue {
-			continue
-		}
-		clear(values)
-		values[tag.value] = tag.keyValue
+		e.update(tag)
 	}
-	t.store[entity] = entityTags
 	t.mu.Unlock()
 }
 
+// Replace the tags of the entity: like Update, the last tag of a key wins.
 func (t *Tagger) Replace(entity string, tags ...*Tag) {
 	t.mu.Lock()
-	entityTags := make(entityStore, 1)
+	e := t.getOrCreate(entity, 0)
+	e.tags = make([]entry, 0, len(tags))
 	for _, tag := range tags {
-		entityTags[tag.key] = map[tagValue]string{
-			tag.value: tag.keyValue,
-		}
+		e.update(tag)
 	}
-	t.store[entity] = entityTags
 	t.mu.Unlock()
 }
 
@@ -163,21 +208,28 @@ func (t *Tagger) GetWithDefault(entity string, defaultTags ...*Tag) []string {
 	return tags
 }
 
+// entries returns the tags of the entity, nil if it's missing, with t.mu read locked.
+func (t *Tagger) entries(entity string) []entry {
+	e := t.store[entity]
+	if e == nil {
+		return nil
+	}
+	return e.tags
+}
+
 func (t *Tagger) GetUnstableWithDefault(entity string, defaultTags ...*Tag) []string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	// a missing entity has a nil entityTags: only the defaults are returned, with the same rules
-	entityTags := t.store[entity]
-	tags := make([]string, 0, len(entityTags)+len(defaultTags))
-	for _, values := range entityTags {
-		for _, keyValue := range values {
-			tags = append(tags, keyValue)
-		}
+	// a missing entity has no entries: only the defaults are returned, with the same rules
+	entries := t.entries(entity)
+	tags := make([]string, 0, len(entries)+len(defaultTags))
+	for i := range entries {
+		tags = append(tags, entries[i].keyValue)
 	}
 	// a linear scan: there are only a few default tags, and a map would allocate on each call
 	for i, d := range defaultTags {
-		if len(entityTags[d.key]) > 0 || hasKey(defaultTags[i+1:], d.key) {
+		if hasEntryKey(entries, d.key) || hasKey(defaultTags[i+1:], d.key) {
 			// the entity has this key, or a later default tag overrides it
 			continue
 		}
@@ -199,13 +251,10 @@ func (t *Tagger) GetUnstable(entity string) []string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	entityTags := t.store[entity]
-	// most keys have a single value
-	tags := make([]string, 0, len(entityTags))
-	for _, values := range entityTags {
-		for _, keyValue := range values {
-			tags = append(tags, keyValue)
-		}
+	entries := t.entries(entity)
+	tags := make([]string, len(entries))
+	for i := range entries {
+		tags[i] = entries[i].keyValue
 	}
 	return tags
 }
@@ -214,29 +263,26 @@ func (t *Tagger) GetIndexed(entity string) map[string]struct{} {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	tags := make(map[string]struct{})
-
-	entityTags, ok := t.store[entity]
-	if !ok {
-		return tags
-	}
-	for tagKey := range entityTags {
-		for _, keyValue := range entityTags[tagKey] {
-			tags[keyValue] = struct{}{}
-		}
+	entries := t.entries(entity)
+	tags := make(map[string]struct{}, len(entries))
+	for i := range entries {
+		tags[entries[i].keyValue] = struct{}{}
 	}
 	return tags
 }
 
+// Stats returns the number of entities, of keys and of tags.
 func (t *Tagger) Stats() (float64, float64, float64) {
 	t.mu.RLock()
 
 	entities, keys, tags := len(t.store), 0, 0
-	for _, entityTags := range t.store {
-		keys += len(entityTags)
-		for tagKey := range entityTags {
-			tags += len(entityTags[tagKey])
+	for _, e := range t.store {
+		for i := range e.tags {
+			if !hasEntryKey(e.tags[:i], e.tags[i].key) {
+				keys++
+			}
 		}
+		tags += len(e.tags)
 	}
 	t.mu.RUnlock()
 	return float64(entities), float64(keys), float64(tags)
@@ -247,15 +293,13 @@ func (t *Tagger) Print() {
 
 	b := bytes.Buffer{}
 	entities, tagNumber := len(t.store), 0
-	for entity, entityTags := range t.store {
-		tags := make([]string, 0)
-		for _, values := range entityTags {
-			for _, keyValue := range values {
-				tags = append(tags, keyValue)
-			}
+	for name, e := range t.store {
+		tags := make([]string, len(e.tags))
+		for i := range e.tags {
+			tags[i] = e.tags[i].keyValue
 		}
 		sort.Strings(tags)
-		b.WriteString(fmt.Sprintf("  - %q: %q\n", entity, tags))
+		b.WriteString(fmt.Sprintf("  - %q: %q\n", name, tags))
 		tagNumber += len(tags)
 	}
 	t.mu.RUnlock()

@@ -1,7 +1,10 @@
 package tagger
 
 import (
+	"fmt"
+	"runtime"
 	"sort"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -547,4 +550,61 @@ func BenchmarkTaggerUpdate(b *testing.B) {
 	for b.Loop() {
 		tagger.Update("192.168.1.1", tags...)
 	}
+}
+
+func BenchmarkGetUnstable(b *testing.B) {
+	tagger := NewTagger()
+	tagger.Update("192.168.1.1", NewTagUnsafe("lease", "laptop"), NewTagUnsafe("mac", "aa-bb-cc-dd-ee-ff"), NewTagUnsafe("vendor", "apple"))
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = tagger.GetUnstable("192.168.1.1")
+	}
+}
+
+// BenchmarkTaggerMemory reports the heap kept per entity, for ARP-like entities with 3 tags.
+func BenchmarkTaggerMemory(b *testing.B) {
+	const entities = 10000
+	tags := make([][]*Tag, entities)
+	names := make([]string, entities)
+	for i := range tags {
+		names[i] = "192.168." + strconv.Itoa(i/256) + "." + strconv.Itoa(i%256)
+		tags[i] = []*Tag{
+			NewTagUnsafe("mac", fmt.Sprintf("aa-bb-cc-dd-%02x-%02x", i/256, i%256)),
+			NewTagUnsafe("device", "br0"),
+			NewTagUnsafe("vendor", "apple"),
+		}
+	}
+	var perEntity float64
+	for b.Loop() {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		tagger := NewTagger()
+		for i := range names {
+			tagger.Update(names[i], tags[i]...)
+		}
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		perEntity = float64(after.HeapAlloc-before.HeapAlloc) / entities
+		runtime.KeepAlive(tagger)
+	}
+	b.ReportMetric(perEntity, "B/entity")
+}
+
+func TestStats(t *testing.T) {
+	tagger := NewTagger()
+	tagger.Add("a", NewTagUnsafe("lease", "x"), NewTagUnsafe("lease", "y"), NewTagUnsafe("lease", "y"), NewTagUnsafe("mac", "m"))
+	tagger.Replace("b", NewTagUnsafe("vendor", "v1"), NewTagUnsafe("vendor", "v2"))
+	tagger.Update("c")
+	entities, keys, tags := tagger.Stats()
+	assert.Equal(t, 3., entities)
+	assert.Equal(t, 3., keys)
+	assert.Equal(t, 4., tags)
+	assert.Equal(t, []string{"vendor:v2"}, tagger.Get("b"))
+	assert.Equal(t, []string{}, tagger.Get("c"))
+
+	// the other values of the key are removed, the other keys keep their order
+	tagger.Add("a", NewTagUnsafe("device", "br0"), NewTagUnsafe("lease", "z"))
+	tagger.Update("a", NewTagUnsafe("lease", "w"))
+	assert.Equal(t, []string{"lease:w", "mac:m", "device:br0"}, tagger.GetUnstable("a"))
 }
