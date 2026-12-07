@@ -1,16 +1,41 @@
 package datadog
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/JulienBalestra/monitoring/pkg/metrics"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// appendSeries must write the same bytes as encoding/json, which the payloads used before it.
+// assertEncodingJSON asserts that b is the JSON of s, the same bytes as encoding/json for valid UTF-8.
+// Invalid UTF-8 is replaced with U+FFFD escaped or not depending on the encoding/json: the decoded series are compared.
+func assertEncodingJSON(t testing.TB, s *metrics.Series, b []byte) {
+	exp, err := json.Marshal(s)
+	require.NoError(t, err)
+	valid := utf8.ValidString(s.Metric) && utf8.ValidString(s.Host) && utf8.ValidString(s.Type)
+	for _, tag := range s.Tags {
+		valid = valid && utf8.ValidString(tag)
+	}
+	if valid {
+		require.Equal(t, string(exp), string(b))
+		return
+	}
+	var got, want metrics.Series
+	require.NoError(t, json.Unmarshal(b, &got))
+	require.NoError(t, json.Unmarshal(exp, &want))
+	require.Equal(t, want, got)
+	// the bytes of the classic encoding/json, unless a valid U+FFFD is mixed with the invalid UTF-8
+	if !bytes.Contains(b, []byte("\uFFFD")) {
+		require.Equal(t, string(bytes.ReplaceAll(exp, []byte("\uFFFD"), []byte(`\ufffd`))), string(b))
+	}
+}
+
+// appendSeries must write the same JSON as encoding/json, which the payloads used before it.
 func TestAppendSeriesMatchesEncodingJSON(t *testing.T) {
 	for name, s := range map[string]metrics.Series{
 		"zero":       {},
@@ -26,16 +51,14 @@ func TestAppendSeriesMatchesEncodingJSON(t *testing.T) {
 		"fractions":  {Points: [][2]float64{{123.456, 1.0 / 3}, {2.5e-5, 5e-324}}, Interval: 9.5},
 		"html":       {Metric: "<a&b>", Host: "x>y", Tags: []string{"k:<script>&amp;"}},
 		"escapes":    {Metric: "a\"b\\c", Host: "\b\f\n\r\t", Tags: []string{"\x00\x01\x1f\x7f", "a/b"}},
-		"utf8":       {Metric: "é", Host: "日本", Tags: []string{"ssid:café 📶", "  "}},
+		"utf8":       {Metric: "é", Host: "日本", Tags: []string{"ssid:café 📶", "\u2028\u2029"}},
 		"bad utf8":   {Metric: "\xff", Host: "a\xc3", Tags: []string{"\xed\xa0\x80", "x\xe2\x80"}},
 		"empty tags": {Metric: "m", Tags: []string{""}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			exp, err := json.Marshal(&s)
-			require.NoError(t, err)
 			b, err := appendSeries(nil, &s)
 			require.NoError(t, err)
-			assert.Equal(t, string(exp), string(b))
+			assertEncodingJSON(t, &s, b)
 		})
 	}
 }
@@ -57,7 +80,7 @@ func TestAppendSeriesNonFinite(t *testing.T) {
 
 func FuzzAppendSeries(f *testing.F) {
 	f.Add("network.statistics.rx_bytes", "router", "device:eth0", 1700000000., 42., 10.)
-	f.Add("<m>", "h ", "\xff\x00", -0.5, 1e-7, 1e21)
+	f.Add("<m>", "h\u2028", "\xff\x00", -0.5, 1e-7, 1e21)
 	f.Fuzz(func(t *testing.T, metric, host, tag string, ts, v, interval float64) {
 		s := metrics.Series{
 			Metric:   metric,
@@ -67,7 +90,7 @@ func FuzzAppendSeries(f *testing.F) {
 			Host:     host,
 			Tags:     []string{tag, metric},
 		}
-		exp, expErr := json.Marshal(&s)
+		_, expErr := json.Marshal(&s)
 		b, err := appendSeries(nil, &s)
 		if expErr != nil {
 			if err == nil {
@@ -78,9 +101,7 @@ func FuzzAppendSeries(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if string(exp) != string(b) {
-			t.Fatalf("\n got %s\nwant %s", b, exp)
-		}
+		assertEncodingJSON(t, &s, b)
 	})
 }
 

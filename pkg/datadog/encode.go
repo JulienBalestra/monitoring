@@ -9,8 +9,10 @@ import (
 	"github.com/pkg/errors"
 )
 
-// appendSeries appends the JSON encoding of s to b, byte for byte like json.Marshal(s):
+// appendSeries appends the JSON encoding of s to b, byte for byte like json.Marshal(s) for valid UTF-8:
 // the fields in the struct order, with the same omitempty rules, string escaping and float formatting.
+// Invalid UTF-8 is replaced with an escaped \ufffd, like the classic encoding/json (GOEXPERIMENT=nojsonv2):
+// the encoding/json based on encoding/json/v2, the default of Go 1.27, writes U+FFFD as is. Both decode the same.
 // Series has a fixed shape, so this skips the reflection of encoding/json, which took about half the CPU
 // of a payload, and allocates nothing once b has grown.
 // Like encoding/json, a NaN or infinite value returns an error.
@@ -154,13 +156,13 @@ func appendString(b []byte, s string) []byte {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
 			b = append(b, s[start:i]...)
-			b = append(b, `�`...)
+			b = append(b, '\\', 'u', 'f', 'f', 'f', 'd')
 			i += size
 			start = i
 			continue
 		}
 		// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR, escaped by encoding/json for JSONP
-		if r == ' ' || r == ' ' {
+		if r == '\u2028' || r == '\u2029' {
 			b = append(b, s[start:i]...)
 			b = append(b, '\\', 'u', '2', '0', '2', hex[r&0xF])
 			i += size
