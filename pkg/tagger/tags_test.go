@@ -611,44 +611,70 @@ func TestStats(t *testing.T) {
 	assert.Equal(t, []string{"lease:w", "mac:m", "device:br0"}, tagger.GetUnstable("a"))
 }
 
-// elapse moves the clock of the tagger d forward, for the next Purge.
+// elapse moves the last sweep of the tagger d back in time, like if d had elapsed.
 func elapse(t *Tagger, d time.Duration) {
-	t.start = t.start.Add(-d)
+	t.sweep = t.sweep.Add(-d)
 }
 
 func TestPurge(t *testing.T) {
+	const maxAge = 4 * time.Hour // a sweep every hour
 	tagger := NewTagger()
 	lease := NewTagUnsafe("lease", "laptop")
-	tagger.Update("written", lease)
-	tagger.Update("read", lease)
-	tagger.Update("idle", lease)
-	tagger.Add("added", lease)
+	for _, name := range []string{"written", "read", "added", "idle", "stats"} {
+		tagger.Update(name, lease)
+	}
+	// a sweep waits for maxAge/4 since the previous one
+	assert.Zero(t, tagger.Purge(maxAge))
+	assert.Zero(t, tagger.generation.Load())
 
-	elapse(tagger, 30*time.Minute)
-	assert.Zero(t, tagger.Purge(time.Hour))
-
+	purges := func(hours int) (purged []int) {
+		for range hours {
+			elapse(tagger, time.Hour)
+			purged = append(purged, tagger.Purge(maxAge))
+		}
+		return purged
+	}
+	assert.Equal(t, []int{0}, purges(1))
 	tagger.Update("written", lease)
 	_ = tagger.GetUnstableWithDefault("read", lease)
-	tagger.Replace("added", lease)
+	tagger.Add("added", lease)
 	_ = tagger.GetUnstable("missing")
+	_, _, _ = tagger.Stats()
 
-	elapse(tagger, 50*time.Minute)
-	assert.Equal(t, 1, tagger.Purge(time.Hour))
+	// idle and stats were last seen before the first sweep: they are removed at the 5th, 5h later
+	assert.Equal(t, []int{0, 0, 0, 2}, purges(4))
 	assert.Empty(t, tagger.GetUnstable("idle"))
+	assert.Empty(t, tagger.GetUnstable("stats"))
 	entities, _, _ := tagger.Stats()
 	assert.Equal(t, 3., entities)
-
-	// Stats doesn't keep entities
-	entities, _, _ = tagger.Stats()
-	assert.Equal(t, 3., entities)
-	elapse(tagger, 2*time.Hour)
-	assert.Equal(t, 3, tagger.Purge(time.Hour))
+	// the others were seen right after the first sweep
+	assert.Equal(t, []int{3}, purges(1))
 	entities, keys, tags := tagger.Stats()
 	assert.Zero(t, entities+keys+tags)
 
 	// a purged entity comes back with its next update
 	tagger.Update("idle", lease)
 	assert.Equal(t, []string{"lease:laptop"}, tagger.Get("idle"))
+}
+
+// An entity seen just before a purge is never removed, however long since the previous purge or NewTagger.
+func TestPurgeKeepsTheEntitiesJustSeen(t *testing.T) {
+	tagger := NewTagger()
+	lease := NewTagUnsafe("lease", "laptop")
+	tagger.Update("a", lease)
+	for range 10 {
+		elapse(tagger, 48*time.Hour)
+		_ = tagger.GetUnstable("a")
+		assert.Zero(t, tagger.Purge(time.Hour))
+	}
+	assert.Equal(t, []string{"lease:laptop"}, tagger.Get("a"))
+	// left alone, it is removed by the 5th purge
+	var purged []int
+	for range 5 {
+		elapse(tagger, 48*time.Hour)
+		purged = append(purged, tagger.Purge(time.Hour))
+	}
+	assert.Equal(t, []int{0, 0, 0, 0, 1}, purged)
 }
 
 func TestPurgeConcurrently(t *testing.T) {
@@ -669,7 +695,7 @@ func TestPurgeConcurrently(t *testing.T) {
 	}
 	for range 100 {
 		elapse(tagger, time.Second)
-		tagger.Purge(0)
+		tagger.Purge(time.Second)
 	}
 	wg.Wait()
 }

@@ -62,7 +62,7 @@ The monitoring application is a single-binary daemon that runs multiple metric c
    - Creates the tagger.
 4. **`monitoring.Start()`**:
    - Launches the Datadog client goroutine (`client.Run()`).
-   - Launches the tagger purge goroutine: every hour, `Tagger.Purge(tagger.DefaultMaxAge)` removes the entities idle for about 12h.
+   - Launches the tagger purge goroutine: every hour, `Tagger.Purge(tagger.DefaultMaxAge)` removes the entities idle for 12h, at the latest after about 16h.
    - Logs a warning for each config entry that matches no registered collector.
    - Starts each configured collector instance in its own goroutine via `collector.RunCollection()`.
    - Sends a `client.up` metric, tagged with `commit:<sha>` and the tags the tagger holds for the hostname.
@@ -134,7 +134,7 @@ Operations:
 - **GetWithDefault / GetUnstableWithDefault** - Retrieve tags with fallback defaults for missing keys
 - **GetIndexed** - Retrieve tags as a set
 - **Stats / Print** - Count entities, keys and tags / print the whole store
-- **Purge** - Remove the entities neither written nor read for longer than a max age. The daemon purges every hour with `DefaultMaxAge` (12h), so the IPs, MACs and DNS clients of departed devices don't stay in memory forever. Without calls to `Purge`, entities are kept forever.
+- **Purge** - Remove the entities neither written nor read for at least a max age. It sweeps the entities at most every quarter of the max age and does nothing in between, so it is cheap to call often; an entity is never removed earlier than the max age. The daemon calls it every hour with `DefaultMaxAge` (12h), so the IPs, MACs and DNS clients of departed devices don't stay in memory forever. Without calls to `Purge`, entities are kept forever.
 
 Tags are built with `NewTag(key, value)` (validated), `NewTagUnsafe(key, value)` or `CreateTags("key:value", ...)`.
 

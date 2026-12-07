@@ -179,10 +179,10 @@ m.Gauge(&metrics.Sample{
 })
 ```
 
-The tagger keeps every entity until it is purged. When entities come and go, like the devices of a network, call `Purge` periodically: it removes the entities neither written nor read for longer than the given age.
+The tagger keeps every entity until it is purged. When entities come and go, like the devices of a network, call `Purge` periodically: it removes the entities neither written nor read for at least the given age, never earlier. It sweeps at most every quarter of that age and does nothing in between, so it is cheap to call often.
 
 ```go
-// every hour, remove the entities idle for about 12h
+// every hour: removes the entities idle for 12h, at the latest after about 16h
 t.Purge(tagger.DefaultMaxAge)
 ```
 

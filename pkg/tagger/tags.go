@@ -17,6 +17,10 @@ const (
 
 	// DefaultMaxAge is the idle time after which Purge removes an entity in the monitoring daemon.
 	DefaultMaxAge = time.Hour * 12
+
+	// purgeSweeps is the number of sweeps of Purge in maxAge: an entity is removed after an idle time
+	// between maxAge and maxAge plus a sweep, maxAge/purgeSweeps.
+	purgeSweeps = 4
 )
 
 // Tag should be created with CreateTags/NewTag to be safe
@@ -87,7 +91,7 @@ type (
 // a map per key cost about 1.3KB per entity.
 type entityTags struct {
 	tags []entry
-	// seen is the clock of the tagger when the entity was last written or read, for Purge
+	// seen is the generation of the tagger when the entity was last written or read, for Purge
 	seen atomic.Int64
 }
 
@@ -155,27 +159,27 @@ type Tagger struct {
 
 	mu *sync.RWMutex
 
-	// start is the monotonic origin of clock: the wall clock jumps when a router syncs it with NTP
-	start time.Time
-	// clock is the number of seconds since start, advanced by Purge only:
-	// the reads mark their entity without reading the time
-	clock atomic.Int64
+	// generation counts the sweeps of Purge, and sweep is the time of the last one, or of NewTagger.
+	// The entities keep the generation they were last seen in: the reads mark them without reading the time.
+	// sweep has the monotonic clock reading of time.Now(): the wall clock jumps when a router syncs it with NTP.
+	generation atomic.Int64
+	sweep      time.Time
 }
 
 func NewTagger() *Tagger {
 	return &Tagger{
 		store: make(tagStore),
 		mu:    &sync.RWMutex{},
-		start: time.Now(),
+		sweep: time.Now(),
 	}
 }
 
-// touch marks e as seen now, with t.mu read or write locked.
+// touch marks e as seen in the current generation, with t.mu read or write locked.
 func (t *Tagger) touch(e *entityTags) {
-	c := t.clock.Load()
-	// most entities are read many times between two purges: write the cache line once
-	if e.seen.Load() != c {
-		e.seen.Store(c)
+	g := t.generation.Load()
+	// most entities are read many times between two sweeps: write the cache line once
+	if e.seen.Load() != g {
+		e.seen.Store(g)
 	}
 }
 
@@ -190,24 +194,33 @@ func (t *Tagger) getOrCreate(name string, n int) *entityTags {
 	return e
 }
 
-// Purge removes the entities neither written nor read for more than maxAge, and returns how many it removed.
+// Purge removes the entities neither written nor read for at least maxAge, and returns how many it removed.
 // Without Purge, the tagger keeps every entity it has been given: each IP, MAC or DNS client ever seen.
-// The idle time is measured with a clock that only Purge advances: called every period,
-// it removes an entity idle for maxAge, give or take a period.
+//
+// Purge sweeps the entities at most every maxAge/4 and does nothing in between: it is cheap to call often.
+// An entity is never removed before maxAge of idle time. Called at least every sweep, Purge removes it
+// before maxAge plus a sweep and the time between two calls. Called less often, each call sweeps,
+// and the entity is removed by the 5th call after it was last seen.
 func (t *Tagger) Purge(maxAge time.Duration) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	now := int64(time.Since(t.start) / time.Second)
-	t.clock.Store(now)
-	maxAgeSeconds := int64(maxAge / time.Second)
+	if time.Since(t.sweep) < maxAge/purgeSweeps {
+		return 0
+	}
+	// An entity seen in the generation g was last seen before the sweep that started g+1.
+	// The sweeps are at least maxAge/purgeSweeps apart, and this one is at least as long after the previous one:
+	// the entities seen in the generations up to current-purgeSweeps have been idle for at least maxAge.
+	idle := t.generation.Load() - purgeSweeps
 	purged := 0
 	for name, e := range t.store {
-		if now-e.seen.Load() > maxAgeSeconds {
+		if e.seen.Load() <= idle {
 			delete(t.store, name)
 			purged++
 		}
 	}
+	t.generation.Add(1)
+	t.sweep = time.Now()
 	return purged
 }
 

@@ -22,8 +22,8 @@ import (
 // unbuffered, each series is a goroutine handoff, and the collectors block while the client sends a payload.
 const DefaultChanSize = 1024
 
-// taggerPurgeInterval is the period of the tagger purges: with tagger.DefaultMaxAge,
-// an entity idle for about 12h is removed, give or take this period.
+// taggerPurgeInterval is the period of the tagger purges: with tagger.DefaultMaxAge, the tagger sweeps every 3h,
+// and an entity is removed once idle for 12h, at the latest after about 16h.
 const taggerPurgeInterval = time.Hour
 
 func NewDefaultConfig() *Config {
