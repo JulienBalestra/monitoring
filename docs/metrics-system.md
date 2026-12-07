@@ -52,7 +52,7 @@ Sends a gauge series immediately. Every call produces a series on the channel.
 
 Sends a gauge only if:
 - The value changed since the last submission for this sample hash, OR
-- More than `maxAge` has elapsed since the last submission
+- At least `maxAge` has elapsed since the last submission, measured between the times of the samples
 
 This is the most commonly used method. It reduces series volume by skipping unchanged values.
 
@@ -63,7 +63,7 @@ Computes the delta between the current and previous sample (by hash). Only sends
 - Zero delta: the stored sample is updated, nothing is sent.
 - Negative delta: returns an error and keeps the old stored sample, so it keeps erroring until the value goes back above it.
 - Interval ≤ 0 (same or older timestamp): returns an error.
-- The interval is rounded to the second. Within a second of the series' previous count interval, the previous interval is kept: collections jitter, and a 9s count next to 10s ones would be a separate series in the payload.
+- The interval is rounded to the second. A measured interval a second away from the series' last reported interval is reported as it, like 9s or 11s for a 10s collector: collections jitter, and a 9s count next to 10s ones would be a separate series in the payload. The same measured interval twice in a row is reported as measured, so a changed collect interval, or an unusual first interval, doesn't stick. Intervals below 4s are always reported as measured: a second is too large a share of them.
 
 #### `CountWithNegativeReset(sample)`
 
@@ -77,7 +77,7 @@ For values that are already a delta, not a running total. A zero value sends not
 
 #### `Purge()`
 
-`Measures` keeps the value, time and last count interval of each series, not the whole sample: its tags are not retained between collections. The time is kept on the monotonic clock of `time.Now()`, so the intervals don't change when the wall clock jumps. `Purge` removes the counter and deviation entries older than `maxAge` (default 12 hours) and returns how many were removed, as `(counts, deviations float64)`. It does nothing until `maxAge` has passed since the last purge, so it is cheap to call on every collection. Long-running collectors should call it to prevent unbounded memory growth.
+`Measures` keeps the value, time and last count interval of each series, not the whole sample: its tags are not retained between collections. The time is kept on the monotonic clock of `time.Now()`, so the intervals don't change when the wall clock jumps. The ages are measured between the times of the samples, on their own clock: the wall clock for samples without monotonic clock reading, like from `time.Unix`. `Purge` removes the counter and deviation entries at least `maxAge` (default 12 hours) older than the last sample and returns how many were removed, as `(counts, deviations float64)`. It does nothing until `maxAge` has passed since the last purge, so it is cheap to call on every collection. Long-running collectors should call it to prevent unbounded memory growth.
 
 #### `Delete(sample)` / `GetTotalSubmittedSeries()`
 
