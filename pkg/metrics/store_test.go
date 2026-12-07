@@ -232,3 +232,30 @@ func TestNewAggregateStore(t *testing.T) {
 		})
 	}
 }
+
+func TestAggregateTagsInAnyOrder(t *testing.T) {
+	st := NewAggregationStore()
+	assert.Equal(t, 0, st.Aggregate(&Series{Metric: metricName, Points: [][2]float64{{1, 1}}, Host: host, Tags: []string{tag1, tag2}}))
+	assert.Equal(t, 1, st.Aggregate(&Series{Metric: metricName, Points: [][2]float64{{2, 2}}, Host: host, Tags: []string{tag2, tag1}}))
+	assert.Equal(t, 0, st.Aggregate(&Series{Metric: metricName, Points: [][2]float64{{3, 3}}, Host: host, Tags: []string{tag1, tag1}}))
+	assert.Equal(t, 2, st.Len())
+}
+
+// The store never writes in the series of the senders, nor in their points.
+func TestAggregateKeepsTheSenderSeries(t *testing.T) {
+	now := float64(time.Now().Unix())
+	old := float64(time.Now().Add(-2 * time.Hour).Unix())
+	// spare capacity: an append in place would be visible to the sender
+	points := make([][2]float64, 2, 4)
+	points[0], points[1] = [2]float64{old, 1}, [2]float64{now, 2}
+	sent := &Series{Metric: metricName, Points: points, Host: host}
+	st := NewAggregationStore()
+	st.Aggregate(sent)
+	st.Aggregate(&Series{Metric: metricName, Points: [][2]float64{{now + 1, 3}}, Host: host})
+	assert.Len(t, sent.Points, 2)
+	assert.Equal(t, [2]float64{}, points[:3][2], "no append in the spare capacity")
+
+	assert.Equal(t, 1, st.GarbageCollect(DatadogMetricsMaxAge()))
+	assert.Equal(t, [][2]float64{{old, 1}, {now, 2}}, points, "no compaction in place")
+	assert.Equal(t, [][2]float64{{now, 2}, {now + 1, 3}}, st.Series()[0].Points)
+}

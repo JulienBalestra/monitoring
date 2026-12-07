@@ -4,18 +4,20 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
 	"github.com/JulienBalestra/monitoring/pkg/metrics"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
+	// the Mozilla root certificates, used only when the system has none, like on dd-wrt
+	_ "golang.org/x/crypto/x509roots/fallback"
 )
 
 /*
@@ -30,6 +32,9 @@ curl  -X POST -H "Content-type: application/json" \
         ]
 }" \
 "https://api.datadoghq.com/api/v1/series?api_key="<DATADOG_API_KEY>""
+
+The client sends the key in the DD-API-KEY header instead:
+the errors of a failed request print its URL, and they are logged.
 */
 
 const (
@@ -38,6 +43,12 @@ const (
 
 	contentEncoding = "Content-Encoding"
 	encodingDeflate = "deflate"
+
+	headerAPIKey = "DD-API-KEY"
+	headerAPPKey = "DD-APPLICATION-KEY"
+
+	// the part of an error response kept in the error message
+	maxErrorBodySize = 4 << 10
 
 	MinimalSendInterval = time.Second * 5
 	DefaultSendInterval = time.Second * 60
@@ -92,14 +103,14 @@ type Client struct {
 	// It is reused because a zlib writer allocates about 800KB.
 	zmu sync.Mutex
 	zw  *zlib.Writer
+	// lastPayloadSize is the size of the last compressed payload, to size the next buffer, protected by zmu
+	lastPayloadSize int
 }
 
 func NewClient(conf *Config) *Client {
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true, // TODO this is needed on dd-wrt, load certificate authority there
-			},
+			Proxy: http.ProxyFromEnvironment,
 		},
 		Timeout: time.Second * 15,
 	}
@@ -114,11 +125,11 @@ func NewClient(conf *Config) *Client {
 		httpClient: httpClient,
 		conf:       conf,
 
-		seriesURL:   "https://api.datadoghq.com/api/v1/series?api_key=" + conf.DatadogAPIKey,
-		hostTagsURL: "https://api.datadoghq.com/api/v1/tags/hosts/" + conf.Host,
-		logsURL: "https://http-intake.logs.datadoghq.com/v1/input/" + conf.DatadogAPIKey +
-			"?hostname=" + conf.Host,
-		ChanSeries: make(chan metrics.Series, conf.ChanSize),
+		// no key in the URLs, see headerAPIKey
+		seriesURL:   "https://api.datadoghq.com/api/v1/series",
+		hostTagsURL: "https://api.datadoghq.com/api/v1/tags/hosts/" + url.PathEscape(conf.Host),
+		logsURL:     "https://http-intake.logs.datadoghq.com/v1/input?hostname=" + url.QueryEscape(conf.Host),
+		ChanSeries:  make(chan metrics.Series, conf.ChanSize),
 
 		hostTagsRefresh:  hostTagsRefresh,
 		hostTagsMinRetry: hostTagsMinRetry,
@@ -178,43 +189,55 @@ func (c *Client) UpdateHostTags(ctx context.Context, tags []string) error {
 		return err
 	}
 	req.Header.Set(contentType, typeApplicationJson)
-	req.Header.Set("DD-API-KEY", c.conf.DatadogAPIKey)
-	req.Header.Set("DD-APPLICATION-KEY", c.conf.DatadogAPPKey)
+	req.Header.Set(headerAPPKey, c.conf.DatadogAPPKey)
+	err = c.do(req)
+	var statusErr *statusError
+	if !errors.As(err, &statusErr) {
+		return err
+	}
+	appKey, keyErr := hideKey(c.conf.DatadogAPPKey)
+	if keyErr != nil {
+		statusErr.msg = fmt.Sprintf("failed to update host tags %s: %v %q", statusErr.msg, keyErr, tags)
+		return statusErr
+	}
+	statusErr.msg = fmt.Sprintf("failed to update host tags %s APP=%q %q", statusErr.msg, appKey, tags)
+	return statusErr
+}
+
+// do sends req with the API key, and closes the response body.
+// An answer with an error status code returns a *statusError: its message has the status code,
+// the hidden API key and the beginning of the response body.
+func (c *Client) do(req *http.Request) error {
+	req.Header.Set(headerAPIKey, c.conf.DatadogAPIKey)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
-
+	defer resp.Body.Close()
 	if resp.StatusCode < 300 {
 		// From https://golang.org/pkg/net/http/#Response:
 		// The default HTTP client's Transport may not reuse HTTP/1.x "keep-alive"
 		// TCP connections if the Body is not read to completion and closed.
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.Body.Close()
+		return nil
 	}
-	bodyBytes, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodySize))
 	if err != nil {
-		return err
+		return fmt.Errorf("status code: %d: failed to read the response: %w", resp.StatusCode, err)
 	}
-	_ = resp.Body.Close()
 	statusErr := &statusError{statusCode: resp.StatusCode}
 	apiKey, err := hideKey(c.conf.DatadogAPIKey)
 	if err != nil {
-		statusErr.msg = fmt.Sprintf("failed to update host tags status code: %d: %v %s %q", resp.StatusCode, err, string(bodyBytes), tags)
+		statusErr.msg = fmt.Sprintf("status code: %d: %v %s", resp.StatusCode, err, body)
 		return statusErr
 	}
-	appKey, err := hideKey(c.conf.DatadogAPPKey)
-	if err != nil {
-		statusErr.msg = fmt.Sprintf("failed to update host tags status code: %d: %v %s %q", resp.StatusCode, err, string(bodyBytes), tags)
-		return statusErr
-	}
-	statusErr.msg = fmt.Sprintf("failed to update host tags status code: %d APP=%q API=%q %s %q", resp.StatusCode, appKey, apiKey, string(bodyBytes), tags)
+	statusErr.msg = fmt.Sprintf("status code: %d API=%q %s", resp.StatusCode, apiKey, body)
 	return statusErr
 }
 
+// Run aggregates the series received on ChanSeries and sends them every SendInterval,
+// until ctx is done or ChanSeries is closed: then it sends the pending series and returns.
 func (c *Client) Run(ctx context.Context) {
-	const timeout = 5 * time.Second
-
 	store := metrics.NewAggregationStore()
 
 	seriesTicker := time.NewTicker(c.conf.SendInterval)
@@ -226,9 +249,12 @@ func (c *Client) Run(ctx context.Context) {
 	if !seriesSignaled {
 		hostTagsWaitGroup := &sync.WaitGroup{}
 		defer hostTagsWaitGroup.Wait()
+		// cancelled before the wait: Run also returns when ChanSeries is closed, with ctx still running
+		hostTagsCtx, hostTagsCancel := context.WithCancel(ctx)
+		defer hostTagsCancel()
 		hostTagsWaitGroup.Add(1)
 		go func() {
-			c.runHostTags(ctx, seriesSent)
+			c.runHostTags(hostTagsCtx, seriesSent)
 			hostTagsWaitGroup.Done()
 		}()
 	}
@@ -239,26 +265,15 @@ func (c *Client) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			c.drainChanSeries(store)
-			storeLen := store.Len()
-			if storeLen > 0 {
-				zctx := zap.L().With(
-					zap.Int("storeLen", storeLen),
-					zap.Duration("timeout", timeout),
-				)
-				// TODO find something better
-				zctx.Info("sending pending series")
-				ctxTimeout, cancel := context.WithTimeout(context.TODO(), timeout)
-				err := c.SendSeries(ctxTimeout, store.Series())
-				cancel()
-				if err != nil {
-					zctx.Error("end of datadog client with pending series", zap.Error(err))
-					return
-				}
-			}
-			zap.L().Info("end of datadog client")
+			c.sendPendingSeries(store)
 			return
 
-		case s := <-c.ChanSeries:
+		case s, ok := <-c.ChanSeries:
+			if !ok {
+				// a closed channel always receives: without returning, the loop spins
+				c.sendPendingSeries(store)
+				return
+			}
 			if !finitePoints(&s) {
 				continue
 			}
@@ -302,22 +317,54 @@ func (c *Client) Run(ctx context.Context) {
 	}
 }
 
+// sendPendingSeries sends the series of store before the end of Run, with a timeout of its own.
+func (c *Client) sendPendingSeries(store *metrics.AggregationStore) {
+	const timeout = 5 * time.Second
+
+	storeLen := store.Len()
+	if storeLen > 0 {
+		zctx := zap.L().With(
+			zap.Int("storeLen", storeLen),
+			zap.Duration("timeout", timeout),
+		)
+		zctx.Info("sending pending series")
+		ctxTimeout, cancel := context.WithTimeout(context.Background(), timeout)
+		err := c.SendSeries(ctxTimeout, store.Series())
+		cancel()
+		if err != nil {
+			zctx.Error("end of datadog client with pending series", zap.Error(err))
+			return
+		}
+	}
+	zap.L().Info("end of datadog client")
+}
+
+func isFinitePoint(p [2]float64) bool {
+	return !math.IsNaN(p[0]) && !math.IsInf(p[0], 0) && !math.IsNaN(p[1]) && !math.IsInf(p[1], 0)
+}
+
 // finitePoints removes the NaN and infinite points of s, and reports if points remain.
 // JSON can't encode them: a single one would fail every send of the store, until it ages out.
+// The points are copied when some are removed: the sender may still use their backing array.
 func finitePoints(s *metrics.Series) bool {
-	i := 0
+	n := 0
 	for _, p := range s.Points {
-		if math.IsNaN(p[0]) || math.IsInf(p[0], 0) || math.IsNaN(p[1]) || math.IsInf(p[1], 0) {
-			continue
+		if isFinitePoint(p) {
+			n++
 		}
-		s.Points[i] = p
-		i++
 	}
-	if i < len(s.Points) {
-		zap.L().Debug("dropped non-finite points", zap.String("metric", s.Metric), zap.Int("points", len(s.Points)-i))
+	if n == len(s.Points) {
+		return n > 0
 	}
-	s.Points = s.Points[:i]
-	return i > 0
+	zap.L().Debug("dropped non-finite points", zap.String("metric", s.Metric), zap.Int("points", len(s.Points)-n))
+	points := make([][2]float64, 0, n)
+	for _, p := range s.Points {
+		if isFinitePoint(p) {
+			points = append(points, p)
+		}
+	}
+	s.Points = points
+	return n > 0
 }
 
 // drainChanSeries aggregates the series buffered in ChanSeries, without waiting for more.
@@ -406,41 +453,36 @@ func (c *Client) SendSeries(ctx context.Context, series []metrics.Series) error 
 	}
 	req.Header.Set(contentType, typeApplicationJson)
 	req.Header.Set(contentEncoding, encodingDeflate)
-	resp, err := c.httpClient.Do(req)
+	err = c.do(req)
 	if err != nil {
+		var statusErr *statusError
+		if errors.As(err, &statusErr) {
+			statusErr.msg = "failed to send series " + statusErr.msg
+		}
 		return err
 	}
-	if resp.StatusCode < 300 {
-		// internal self metrics/counters
-		c.Stats.Lock()
-		c.Stats.SentSeriesBytes += bodyLen
-		c.Stats.SentSeries += float64(len(series))
-		c.Stats.Unlock()
-
-		// From https://golang.org/pkg/net/http/#Response:
-		// The default HTTP client's Transport may not reuse HTTP/1.x "keep-alive"
-		// TCP connections if the Body is not read to completion and closed.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.Body.Close()
-	}
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	_ = resp.Body.Close()
-	apiKey, err := hideKey(c.conf.DatadogAPIKey)
-	if err != nil {
-		return fmt.Errorf("failed to send series status code: %d: %v %s", resp.StatusCode, err, string(bodyBytes))
-	}
-	return fmt.Errorf("failed to send series status code: %d API=%q %s", resp.StatusCode, apiKey, string(bodyBytes))
+	// internal self metrics/counters
+	c.Stats.Lock()
+	c.Stats.SentSeriesBytes += bodyLen
+	c.Stats.SentSeries += float64(len(series))
+	c.Stats.Unlock()
+	return nil
 }
 
-// compressSeries returns the zlib compressed JSON payload of series.
+var (
+	payloadStart = []byte(`{"series":[`)
+	payloadComma = []byte(",")
+	payloadEnd   = []byte("]}\n")
+)
+
+// compressSeries returns the zlib compressed JSON Payload of series.
+// The series are encoded one by one into the compressor: the uncompressed payload, megabytes after an outage,
+// is never held in memory. It costs about 8% more CPU than a single Encode of the Payload.
 func (c *Client) compressSeries(series []metrics.Series) (*bytes.Buffer, error) {
-	// a new buffer for each request: the HTTP transport may still read the body after the response
-	zb := &bytes.Buffer{}
 	c.zmu.Lock()
 	defer c.zmu.Unlock()
+	// a new buffer for each request: the HTTP transport may still read the body after the response
+	zb := bytes.NewBuffer(make([]byte, 0, c.lastPayloadSize+c.lastPayloadSize/4))
 	if c.zw == nil {
 		w, err := zlib.NewWriterLevel(zb, compressionLevel)
 		if err != nil {
@@ -450,7 +492,25 @@ func (c *Client) compressSeries(series []metrics.Series) (*bytes.Buffer, error) 
 	} else {
 		c.zw.Reset(zb)
 	}
-	err := json.NewEncoder(c.zw).Encode(Payload{Series: series})
+	_, err := c.zw.Write(payloadStart)
+	if err != nil {
+		return nil, err
+	}
+	enc := json.NewEncoder(c.zw)
+	for i := range series {
+		if i > 0 {
+			_, err = c.zw.Write(payloadComma)
+			if err != nil {
+				return nil, err
+			}
+		}
+		// the encoder ends each value with a newline, a valid JSON whitespace
+		err = enc.Encode(&series[i])
+		if err != nil {
+			return nil, err
+		}
+	}
+	_, err = c.zw.Write(payloadEnd)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +518,7 @@ func (c *Client) compressSeries(series []metrics.Series) (*bytes.Buffer, error) 
 	if err != nil {
 		return nil, err
 	}
+	c.lastPayloadSize = zb.Len()
 	return zb, nil
 }
 
@@ -475,39 +536,22 @@ func (c *Client) SendLogs(ctx context.Context, buffer *bytes.Buffer) error {
 
 	req.Header.Set(contentType, "text/plain")
 	req.Header.Set(contentEncoding, encodingDeflate)
-	resp, err := c.httpClient.Do(req)
+	err = c.do(req)
 	if err != nil {
 		c.Stats.Lock()
 		c.Stats.SentLogsErrors++
 		c.Stats.Unlock()
+		var statusErr *statusError
+		if errors.As(err, &statusErr) {
+			statusErr.msg = "failed to send logs " + statusErr.msg
+		}
 		return err
 	}
-	if resp.StatusCode < 300 {
-		// internal self metrics/counters
-		c.Stats.Lock()
-		c.Stats.SentLogsBytes += logsBytes
-		c.Stats.Unlock()
-
-		// From https://golang.org/pkg/net/http/#Response:
-		// The default HTTP client's Transport may not reuse HTTP/1.x "keep-alive"
-		// TCP connections if the Body is not read to completion and closed.
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.Body.Close()
-	}
+	// internal self metrics/counters
 	c.Stats.Lock()
-	c.Stats.SentLogsErrors++
+	c.Stats.SentLogsBytes += logsBytes
 	c.Stats.Unlock()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	_ = resp.Body.Close()
-	apiKey, err := hideKey(c.conf.DatadogAPIKey)
-	if err != nil {
-		return fmt.Errorf("failed to send logs status code: %d: %v %s", resp.StatusCode, err, string(bodyBytes))
-	}
-	return fmt.Errorf("failed to send logs status code: %d API=%q %s", resp.StatusCode, apiKey, string(bodyBytes))
+	return nil
 }
 
 func (c *Client) MetricClientUp(host string, tags ...string) {

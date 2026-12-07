@@ -213,4 +213,5 @@ The sink buffers the log lines and sends them in a background goroutine every mi
 - **Graceful shutdown**: Cancel the context passed to `Run()`. It flushes pending series with a 5-second timeout before returning.
 - **Compression**: Series and logs payloads are zlib-compressed at the default level: on a typical series payload, it is about 3.5 times cheaper than the best compression, for a payload about 12% bigger (2.5% of the JSON size instead of 2.2%). Host tags are plain JSON.
 - **Send interval**: Must be >= 5 seconds. If set below this, defaults to 60 seconds.
-- **Datadog site**: The endpoints are hard-coded to the US1 site (`datadoghq.com`). TLS certificates are not verified.
+- **Datadog site**: The endpoints are hard-coded to the US1 site (`datadoghq.com`). TLS certificates are verified, with embedded fallback roots for systems without any. The API key is sent in the `DD-API-KEY` header, never in a URL.
+- **Closing `ChanSeries`**: `Run()` flushes the pending series and returns, like on cancellation.

@@ -87,9 +87,9 @@ For values that are already a delta, not a running total. A zero value sends not
 Samples are identified by an FNV hash of:
 - Metric name
 - Host
-- Sorted tags
+- Tags, in any order
 
-A `0xff` byte, which never appears in UTF-8, separates the strings: `"ab"+"c"` and `"a"+"bc"` don't collide. `Hash()` sorts `Tags` in place, which reorders the caller's slice.
+A `0xff` byte, which never appears in UTF-8, separates the strings: `"ab"+"c"` and `"a"+"bc"` don't collide. Each tag is hashed on its own and the tag hashes are summed, so the order of the tags doesn't matter, and `Hash()` never writes to `Tags`: the slice is often shared with series the client goroutine is reading. The aggregation store hashes tags the same way.
 
 This hash is used as the key for both counter tracking (previous values for delta computation) and deviation detection (previous values for change detection).
 
@@ -100,11 +100,11 @@ The `AggregationStore` lives in the Datadog client goroutine and batches series 
 ### Flow
 
 1. Series arrive on `ChanSeries` from collectors
-2. Points with a NaN or infinite value are dropped: JSON can't encode them, and a single one would fail every send. `Aggregate()` merges series with matching FNV hash (metric + host + type + interval + tags) by appending their points
+2. Points with a NaN or infinite value are dropped: JSON can't encode them, and a single one would fail every send. `Aggregate()` merges series with matching FNV hash (metric + host + type + interval + tags) by appending their points. The store keeps its own copy of each series and never writes in the sender's `Points`
 3. On send-interval tick: all aggregated series are flushed via `SendSeries()`, in one request
 4. On success: store is reset (pre-allocated to 90% of previous size). After the first success, a goroutine starts sending the host tags, if any, then refreshes them hourly.
 5. On failure: `SentSeriesErrors` is incremented and garbage collection removes points older than 1 hour
-6. On context cancellation: the series still buffered in `ChanSeries` are aggregated, then the pending series are flushed once, with a 5s timeout
+6. On context cancellation: the series still buffered in `ChanSeries` are aggregated, then the pending series are flushed once, with a 5s timeout. Closing `ChanSeries` also ends `Run()`, after the same flush
 
 ### Garbage Collection
 
@@ -117,16 +117,16 @@ Series are sent to `https://api.datadoghq.com/api/v1/series` as:
 - **Method**: POST
 - **Body**: JSON `{"series": [...]}` compressed with zlib (default level, one reused compressor)
 - **Headers**: `Content-Type: application/json`, `Content-Encoding: deflate`
-- **Authentication**: API key in query parameter
+- **Authentication**: `DD-API-KEY` header, on every endpoint: a key in the URL would show in the errors of failed requests, which are logged and forwarded to Datadog
 
 The other endpoints:
 
 | Payload | Request |
 |---------|---------|
-| Logs | `POST https://http-intake.logs.datadoghq.com/v1/input/<API key>?hostname=<host>`, zlib-compressed `text/plain` (the caller compresses, see `pkg/datadog/forward/`) |
+| Logs | `POST https://http-intake.logs.datadoghq.com/v1/input?hostname=<host>`, `DD-API-KEY` header, zlib-compressed `text/plain` (the caller compresses, see `pkg/datadog/forward/`) |
 | Host tags | `PUT https://api.datadoghq.com/api/v1/tags/hosts/<host>`, plain JSON, `DD-API-KEY` and `DD-APPLICATION-KEY` headers |
 
-All endpoints are on the US1 Datadog site (`datadoghq.com`). The HTTP client times out after 15s and skips TLS certificate verification (`InsecureSkipVerify`), because DD-WRT has no certificate authorities.
+All endpoints are on the US1 Datadog site (`datadoghq.com`). The HTTP client times out after 15s, honors the `HTTPS_PROXY` environment variables, and verifies TLS certificates. `pkg/datadog` imports `golang.org/x/crypto/x509roots/fallback`: its embedded Mozilla roots are used only when the system has none, like on DD-WRT (about 130-200KB of binary). An error response is truncated to 4KB in the error message.
 
 ## Self-Instrumentation
 

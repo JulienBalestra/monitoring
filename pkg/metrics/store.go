@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,6 +34,7 @@ func (st *AggregationStore) Reset() {
 	st.mu.Unlock()
 }
 
+// GarbageCollect removes the points older than threshold, and the series left without points.
 func (st *AggregationStore) GarbageCollect(threshold float64) int {
 	gc := 0
 	if threshold == 0 {
@@ -40,24 +42,35 @@ func (st *AggregationStore) GarbageCollect(threshold float64) int {
 	}
 	st.mu.Lock()
 	for k, v := range st.store {
-		i := 0
+		n := 0
 		for _, p := range v.Points {
-			ts := p[0]
-			if ts < threshold {
-				gc++
-				continue
+			if p[0] >= threshold {
+				n++
 			}
-			v.Points[i] = p
-			i++
 		}
-		if i == 0 {
+		gc += len(v.Points) - n
+		switch n {
+		case 0:
 			delete(st.store, k)
-			continue
+		case len(v.Points):
+		default:
+			v.Points = filterPoints(v.Points, n, func(p [2]float64) bool { return p[0] >= threshold })
 		}
-		v.Points = v.Points[:i]
 	}
 	st.mu.Unlock()
 	return gc
+}
+
+// filterPoints returns the n points of points that keep reports, in a new slice:
+// the points may share their backing array with the sender of the series, they are never written.
+func filterPoints(points [][2]float64, n int, keep func([2]float64) bool) [][2]float64 {
+	kept := make([][2]float64, 0, n)
+	for _, p := range points {
+		if keep(p) {
+			kept = append(kept, p)
+		}
+	}
+	return kept
 }
 
 func (st *AggregationStore) Series() []Series {
@@ -70,6 +83,8 @@ func (st *AggregationStore) Series() []Series {
 	return series
 }
 
+// Aggregate stores the series, appending the points of the ones already stored with the same
+// metric, host, type, interval and tags, in any order. It returns the number of series appended.
 func (st *AggregationStore) Aggregate(series ...*Series) int {
 	matchingSeries := 0
 	st.mu.Lock()
@@ -82,13 +97,14 @@ func (st *AggregationStore) Aggregate(series ...*Series) int {
 		h = fnv.AddString(h, s.Type)
 		h = fnv.Add(h, hashSeparator)
 		h = fnv.Add(h, uint64(int64(s.Interval)))
-		for _, tag := range s.Tags {
-			h = fnv.Add(h, hashSeparator)
-			h = fnv.AddString(h, tag)
-		}
+		h = hashTags(h, s.Tags)
 		existing, ok := st.store[h]
 		if !ok {
-			st.store[h] = s
+			// a copy, with clipped points: the store never writes in the caller's series nor in its slices,
+			// the appends of the next points allocate instead of using the spare capacity
+			stored := *s
+			stored.Points = slices.Clip(s.Points)
+			st.store[h] = &stored
 			continue
 		}
 		matchingSeries++

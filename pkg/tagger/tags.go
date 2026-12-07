@@ -61,7 +61,8 @@ func CreateTags(s ...string) ([]*Tag, error) {
 	var tags []*Tag
 	for _, t := range s {
 		index := strings.Index(t, keyValueJoin)
-		if index == -1 || index+1 >= len(t) {
+		// like NewTag: the key and the value must not be empty
+		if index <= 0 || index+1 >= len(t) {
 			return tags, errors.New("invalid tag: " + t)
 		}
 		tags = append(tags, NewTagUnsafe(t[:index], t[index+1:]))
@@ -120,9 +121,19 @@ func (t *Tagger) Update(entity string, tags ...*Tag) {
 		entityTags = make(entityStore, 1)
 	}
 	for _, tag := range tags {
-		entityTags[tag.key] = map[tagValue]string{
-			tag.value: tag.keyValue,
+		values := entityTags[tag.key]
+		if values == nil {
+			entityTags[tag.key] = map[tagValue]string{
+				tag.value: tag.keyValue,
+			}
+			continue
 		}
+		// collectors update the same tags at each collection: reuse the map instead of allocating one
+		if len(values) == 1 && values[tag.value] == tag.keyValue {
+			continue
+		}
+		clear(values)
+		values[tag.value] = tag.keyValue
 	}
 	t.store[entity] = entityTags
 	t.mu.Unlock()
@@ -156,14 +167,9 @@ func (t *Tagger) GetUnstableWithDefault(entity string, defaultTags ...*Tag) []st
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	entityTags, ok := t.store[entity]
+	// a missing entity has a nil entityTags: only the defaults are returned, with the same rules
+	entityTags := t.store[entity]
 	tags := make([]string, 0, len(entityTags)+len(defaultTags))
-	if !ok {
-		for _, d := range defaultTags {
-			tags = append(tags, d.keyValue)
-		}
-		return tags
-	}
 	for _, values := range entityTags {
 		for _, keyValue := range values {
 			tags = append(tags, keyValue)

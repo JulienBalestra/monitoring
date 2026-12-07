@@ -1,9 +1,11 @@
 package datadog
 
 import (
+	"bytes"
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -37,7 +39,7 @@ func TestUpdateHostTags(t *testing.T) {
 	var gotMethod, gotPath, gotAPIKey, gotAPPKey string
 	var gotBody HostTags
 	status := http.StatusCreated
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod, gotPath = r.Method, r.URL.Path
 		gotAPIKey, gotAPPKey = r.Header.Get("DD-API-KEY"), r.Header.Get("DD-APPLICATION-KEY")
 		assert.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
@@ -78,7 +80,7 @@ func TestUpdateHostTags(t *testing.T) {
 func newHostTagsTestClient(t *testing.T, statuses ...int) (*Client, *atomic.Int32) {
 	t.Helper()
 	requests := &atomic.Int32{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := int(requests.Add(1))
 		w.WriteHeader(statuses[min(n, len(statuses))-1])
 	}))
@@ -151,7 +153,7 @@ func TestIsPermanent(t *testing.T) {
 func TestSendSeriesConcurrentPayloads(t *testing.T) {
 	var mu sync.Mutex
 	var got []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, encodingDeflate, r.Header.Get(contentEncoding))
 		zr, err := zlib.NewReader(r.Body)
 		if !assert.NoError(t, err) {
@@ -202,7 +204,7 @@ func TestSendSeriesConcurrentPayloads(t *testing.T) {
 func TestRunSendsBufferedSeriesOnCancel(t *testing.T) {
 	var mu sync.Mutex
 	var got []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		zr, err := zlib.NewReader(r.Body)
 		if !assert.NoError(t, err) {
 			return
@@ -259,4 +261,162 @@ func TestFinitePoints(t *testing.T) {
 	s = metrics.Series{Points: [][2]float64{{1, math.NaN()}}}
 	assert.False(t, finitePoints(&s))
 	assert.Len(t, s.Points, 0)
+}
+
+const testAPIKey = "api-key-0123456789"
+
+// newSeriesTestServer decodes the series payloads, after checking the API key header.
+func newSeriesTestServer(t *testing.T, status int) (*httptest.Server, func() []metrics.Series) {
+	t.Helper()
+	var mu sync.Mutex
+	var got []metrics.Series
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, testAPIKey, r.Header.Get(headerAPIKey))
+		assert.NotContains(t, r.URL.String(), testAPIKey)
+		zr, err := zlib.NewReader(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		var p Payload
+		if !assert.NoError(t, json.NewDecoder(zr).Decode(&p)) {
+			return
+		}
+		mu.Lock()
+		got = append(got, p.Series...)
+		mu.Unlock()
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []metrics.Series {
+		mu.Lock()
+		defer mu.Unlock()
+		return got
+	}
+}
+
+// The errors of a failed request print its URL: the key must not be in it.
+func TestAPIKeyNotInURLs(t *testing.T) {
+	c := NewClient(&Config{Host: "my router", DatadogAPIKey: testAPIKey})
+	for _, u := range []string{c.seriesURL, c.logsURL, c.hostTagsURL} {
+		assert.NotContains(t, u, testAPIKey)
+	}
+	assert.Equal(t, "https://http-intake.logs.datadoghq.com/v1/input?hostname=my+router", c.logsURL)
+	assert.Equal(t, "https://api.datadoghq.com/api/v1/tags/hosts/my%20router", c.hostTagsURL)
+
+	// a connection error
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	c.seriesURL, c.logsURL = srv.URL, srv.URL
+	c.httpClient = srv.Client()
+	srv.Close()
+	err := c.SendSeries(context.Background(), []metrics.Series{{Metric: "m", Points: [][2]float64{{1, 1}}}})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), testAPIKey)
+	err = c.SendLogs(context.Background(), bytes.NewBufferString("log"))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), testAPIKey)
+}
+
+func TestSendErrorStatus(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, testAPIKey, r.Header.Get(headerAPIKey))
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 2*maxErrorBodySize))
+	}))
+	defer srv.Close()
+	c := NewClient(&Config{Host: "router", DatadogAPIKey: testAPIKey})
+	c.seriesURL, c.logsURL = srv.URL, srv.URL
+	c.httpClient = srv.Client()
+
+	err := c.SendSeries(context.Background(), []metrics.Series{{Metric: "m", Points: [][2]float64{{1, 1}}}})
+	require.Error(t, err)
+	assert.True(t, isPermanent(err))
+	assert.Contains(t, err.Error(), `failed to send series status code: 403 API="api-key-***"`)
+	assert.Less(t, len(err.Error()), maxErrorBodySize+100, "the response body is truncated")
+	assert.Equal(t, float64(0), c.Stats.SentSeries)
+
+	err = c.SendLogs(context.Background(), bytes.NewBufferString("log"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to send logs status code: 403")
+	assert.Equal(t, float64(1), c.Stats.SentLogsErrors)
+}
+
+// A closed ChanSeries ends Run, after sending the pending series: it must not spin, nor wait for ctx.
+func TestRunReturnsOnClosedChanSeries(t *testing.T) {
+	srv, got := newSeriesTestServer(t, http.StatusAccepted)
+	c := NewClient(&Config{
+		Host:          "router",
+		HostTags:      []string{"os:dd-wrt"},
+		DatadogAPIKey: testAPIKey,
+		DatadogAPPKey: testAPIKey,
+		ChanSize:      1,
+		SendInterval:  time.Hour,
+	})
+	c.seriesURL = srv.URL
+	c.httpClient = srv.Client()
+	c.ChanSeries <- metrics.Series{Metric: "metric.a", Points: [][2]float64{{float64(time.Now().Unix()), 1}}}
+	close(c.ChanSeries)
+
+	done := make(chan struct{})
+	go func() {
+		c.Run(context.Background())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run didn't return")
+	}
+	require.Len(t, got(), 1)
+	assert.Equal(t, "metric.a", got()[0].Metric)
+}
+
+// The streamed payload decodes like the encoding of a Payload.
+func TestCompressSeriesPayload(t *testing.T) {
+	c := NewClient(&Config{Host: "router", DatadogAPIKey: testAPIKey})
+	for _, n := range []int{1, 2, 100} {
+		series := benchSeries(n)
+		zb, err := c.compressSeries(series)
+		require.NoError(t, err)
+		zr, err := zlib.NewReader(zb)
+		require.NoError(t, err)
+		b, err := io.ReadAll(zr)
+		require.NoError(t, err)
+		require.True(t, json.Valid(b))
+		var p Payload
+		require.NoError(t, json.Unmarshal(b, &p))
+		assert.Equal(t, Payload{Series: series}, p)
+	}
+}
+
+func TestFinitePointsKeepsTheSenderPoints(t *testing.T) {
+	points := [][2]float64{{1, math.NaN()}, {2, 2}}
+	s := metrics.Series{Points: points}
+	assert.True(t, finitePoints(&s))
+	assert.Equal(t, [][2]float64{{2, 2}}, s.Points)
+	assert.True(t, math.IsNaN(points[0][1]))
+	assert.Equal(t, [2]float64{2, 2}, points[1])
+}
+
+func benchSeries(n int) []metrics.Series {
+	series := make([]metrics.Series, n)
+	for i := range series {
+		series[i] = metrics.Series{
+			Metric:   "network.statistics.rx_bytes",
+			Points:   [][2]float64{{float64(1700000000 + i), float64(i)}},
+			Type:     metrics.TypeCount,
+			Interval: 10,
+			Host:     "router",
+			Tags:     []string{"collector:network-statistics", "device:eth" + strconv.Itoa(i), "os:dd-wrt"},
+		}
+	}
+	return series
+}
+
+func BenchmarkCompressSeries(b *testing.B) {
+	c := NewClient(&Config{Host: "router", DatadogAPIKey: testAPIKey})
+	series := benchSeries(500)
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = c.compressSeries(series)
+	}
 }

@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -213,6 +214,40 @@ func TestGaugeDeviation(t *testing.T) {
 			assert.True(t, m.GaugeDeviation(tc.sample, time.Hour*24))
 			assert.False(t, m.GaugeDeviation(tc.sample, time.Hour*24))
 		})
+	}
+}
+
+// Hash reads the tags of the sample: they may be shared with series read by the client concurrently.
+func TestMetricHashKeepsTags(t *testing.T) {
+	tags := []string{"z:1", "a:1", "m:1"}
+	s := &Sample{Name: "metric", Host: "host", Tags: tags}
+	h := s.Hash()
+	assert.Equal(t, []string{"z:1", "a:1", "m:1"}, tags)
+	assert.Equal(t, h, (&Sample{Name: "metric", Host: "host", Tags: []string{"a:1", "m:1", "z:1"}}).Hash())
+	assert.NotEqual(t, h, (&Sample{Name: "metric", Host: "host", Tags: []string{"a:1", "m:1", "z:1", "z:1"}}).Hash())
+	assert.NotEqual(t, h, (&Sample{Name: "metric", Host: "host"}).Hash())
+}
+
+// The plain sums of the FNV hashes of these tag sets collide.
+func TestMetricHashTagSets(t *testing.T) {
+	for _, tc := range [][2][]string{
+		{{"k:0", "k:3"}, {"k:1", "k:2"}},
+		{{"src_port:1000", "dst_port:2003"}, {"src_port:1001", "dst_port:2002"}},
+		{{"device:eth0", "vlan:3"}, {"device:eth1", "vlan:2"}},
+	} {
+		one := &Sample{Name: "metric", Host: "host", Tags: tc[0]}
+		two := &Sample{Name: "metric", Host: "host", Tags: tc[1]}
+		assert.NotEqual(t, one.Hash(), two.Hash(), tc)
+	}
+	// exhaustive on small sets: no collision between the pairs of 64 tags
+	seen := make(map[uint64][2]int)
+	for i := 0; i < 64; i++ {
+		for j := i + 1; j < 64; j++ {
+			h := (&Sample{Tags: []string{"k:" + strconv.Itoa(i), "k:" + strconv.Itoa(j)}}).Hash()
+			prev, ok := seen[h]
+			assert.False(t, ok, "%v collides with %d %d", prev, i, j)
+			seen[h] = [2]int{i, j}
+		}
 	}
 }
 

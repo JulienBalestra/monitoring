@@ -92,8 +92,8 @@ func TestGetWithDefault(t *testing.T) {
 				"1:1",
 				"2:2",
 			},
+			// like for a known entity, a default key is only added once
 			[]string{
-				"2:2",
 				"2:2",
 			},
 		},
@@ -337,6 +337,11 @@ func TestCreateTags(t *testing.T) {
 			[]*Tag{},
 			true,
 		},
+		"error empty key": {
+			[]string{":1"},
+			[]*Tag{},
+			true,
+		},
 		"error 1st empty": {
 			[]string{"", "1:1"},
 			[]*Tag{},
@@ -490,6 +495,11 @@ func TestGetUnstableWithDefault(t *testing.T) {
 			defaults: []*Tag{leaseDefault, deviceDefault},
 			exp:      []string{"device:unknown", "lease:laptop", "mac:aa-bb-cc-dd-ee-ff"},
 		},
+		"missing entity last default of a key wins": {
+			entity:   "192.168.1.2",
+			defaults: []*Tag{deviceDefault, NewTagUnsafe("device", "br0")},
+			exp:      []string{"device:br0"},
+		},
 		"last default of a key wins": {
 			entity:   "192.168.1.1",
 			defaults: []*Tag{deviceDefault, NewTagUnsafe("device", "br0")},
@@ -511,5 +521,30 @@ func BenchmarkGetUnstableWithDefault(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = tagger.GetUnstableWithDefault("192.168.1.1", leaseDefault, deviceDefault)
+	}
+}
+
+func TestUpdateReusesValues(t *testing.T) {
+	tagger := NewTagger()
+	tagger.Add("e", NewTagUnsafe("lease", "a"), NewTagUnsafe("lease", "b"))
+	tagger.Update("e", NewTagUnsafe("lease", "c"))
+	assert.Equal(t, []string{"lease:c"}, tagger.Get("e"))
+	tagger.Update("e", NewTagUnsafe("lease", "c"), NewTagUnsafe("lease", "d"))
+	assert.Equal(t, []string{"lease:d"}, tagger.Get("e"))
+
+	lease, mac := NewTagUnsafe("lease", "laptop"), NewTagUnsafe("mac", "aa-bb-cc-dd-ee-ff")
+	tagger.Update("f", lease, mac)
+	allocs := testing.AllocsPerRun(100, func() {
+		tagger.Update("f", lease, mac)
+	})
+	assert.Zero(t, allocs)
+}
+
+func BenchmarkTaggerUpdate(b *testing.B) {
+	tagger := NewTagger()
+	tags := []*Tag{NewTagUnsafe("lease", "laptop"), NewTagUnsafe("mac", "aa-bb-cc-dd-ee-ff"), NewTagUnsafe("vendor", "apple")}
+	b.ReportAllocs()
+	for b.Loop() {
+		tagger.Update("192.168.1.1", tags...)
 	}
 }

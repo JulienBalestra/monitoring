@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"time"
 
 	"github.com/JulienBalestra/dry/pkg/fnv"
@@ -110,12 +109,30 @@ func (s *Sample) Hash() uint64 {
 	h = fnv.AddString(h, s.Name)
 	h = fnv.Add(h, hashSeparator)
 	h = fnv.AddString(h, s.Host)
-	// sort in-place for performance: avoids allocation, subsequent calls are O(n)
-	sort.Strings(s.Tags)
-	for _, tag := range s.Tags {
-		h = fnv.Add(h, hashSeparator)
-		h = fnv.AddString(h, tag)
+	return hashTags(h, s.Tags)
+}
+
+// hashTags adds tags to h regardless of their order, without sorting or copying them:
+// the tags of a sample are often shared with series already sent to the client, which reads them concurrently.
+// Each tag is hashed on its own and the hashes are summed, so duplicated tags still change the result.
+// The FNV hash of each tag is mixed first: FNV ends with a XOR of the last byte, so the plain sums of
+// {"k:0", "k:3"} and {"k:1", "k:2"} are equal.
+func hashTags(h uint64, tags []string) uint64 {
+	var sum uint64
+	for _, tag := range tags {
+		sum += mix64(fnv.AddString(fnv.NewHash(), tag))
 	}
+	h = fnv.Add(h, hashSeparator)
+	return fnv.Add(h, sum)
+}
+
+// mix64 is the finalizer of MurmurHash3: each input bit flips about half of the output bits.
+func mix64(h uint64) uint64 {
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	h *= 0xc4ceb9fe1a85ec53
+	h ^= h >> 33
 	return h
 }
 
