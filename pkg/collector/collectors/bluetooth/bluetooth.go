@@ -147,6 +147,8 @@ func (c *Collector) Collect(ctx context.Context) error {
 				zap.L().Error("failed to get devices", zap.Error(err))
 				return err
 			}
+			// once per collection: the tags of the host are the same for each device
+			hostTags := c.Tags()
 			for _, device := range devices {
 				var newTags []*tagger.Tag
 				if device.Properties.AddressType != "" {
@@ -205,9 +207,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 					Time:  time.Now(),
 					Host:  c.conf.Host,
 
-					Tags: append(tags,
-						c.Tags()...,
-					),
+					Tags: append(tags, hostTags...),
 				}, c.conf.CollectInterval*2)
 
 				err = a.RemoveDevice(device.Path())
@@ -224,7 +224,7 @@ func (c *Collector) Collect(ctx context.Context) error {
 				seenDevices[vendor][macAddress] = struct{}{}
 			}
 
-			now, hostTags := time.Now(), c.Tags()
+			now := time.Now()
 			for vendor := range reportedVendors {
 				if _, ok := seenDevices[vendor]; ok {
 					continue
