@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -363,4 +364,98 @@ func TestIncrWithInterval(t *testing.T) {
 	assert.True(t, IsCountNegative(m.IncrWithInterval(sample(-1, 2*time.Hour), 10*time.Second)))
 	assert.Len(t, ch, 0)
 	assert.Equal(t, 3., m.GetTotalSubmittedSeries())
+}
+
+// The count intervals within a second of the previous one keep it: the series stays one series in the payload.
+func TestCountIntervalJitter(t *testing.T) {
+	now := time.Now()
+	ch := make(chan Series, 10)
+	m := NewMeasures(ch)
+	sample := func(v float64, after time.Duration) *Sample {
+		return &Sample{Name: "metric", Value: v, Time: now.Add(after), Host: "host", Tags: []string{"a:b"}}
+	}
+	require.NoError(t, m.Count(sample(0, 0)))
+	var intervals []float64
+	for i, after := range []time.Duration{
+		10 * time.Second,
+		19400 * time.Millisecond, // 9.4s
+		30600 * time.Millisecond, // 11.2s
+		40 * time.Second,         // zero count: keeps the interval
+		50 * time.Second,         // 10s
+		80 * time.Second,         // 30s: the collect interval changed
+		109 * time.Second,        // 29s
+	} {
+		v := float64(i + 1)
+		if after == 40*time.Second {
+			v = float64(i)
+		}
+		require.NoError(t, m.Count(sample(v, after)))
+		if len(ch) == 1 {
+			intervals = append(intervals, (<-ch).Interval)
+		}
+	}
+	assert.Equal(t, []float64{10, 10, 10, 10, 30, 30}, intervals)
+
+	// Incr too, after its first increment without interval
+	for _, after := range []time.Duration{0, 10 * time.Second, 21 * time.Second, 32 * time.Second, 44 * time.Second} {
+		require.NoError(t, m.Incr(&Sample{Name: "incr", Value: 1, Time: now.Add(after), Host: "host"}))
+	}
+	require.Len(t, ch, 5)
+	// 10s, 11s, 11s then 12s: two seconds away from 10s
+	for _, exp := range []float64{0, 10, 10, 10, 12} {
+		assert.Equal(t, exp, (<-ch).Interval)
+	}
+}
+
+func TestGaugeDeviationAndPurgeAge(t *testing.T) {
+	ch := make(chan Series, 10)
+	m := NewMeasuresWithMaxAge(ch, time.Hour)
+	sample := &Sample{Name: "metric", Value: 1, Time: time.Now(), Host: "host"}
+	assert.True(t, m.GaugeDeviation(sample, time.Minute))
+	assert.False(t, m.GaugeDeviation(sample, time.Minute))
+	// the age of the stored point is from the time of its sample
+	old := Sample{Name: "old", Value: 1, Time: time.Now().Add(-2 * time.Minute), Host: "host"}
+	assert.True(t, m.GaugeDeviation(&old, time.Minute))
+	assert.False(t, m.GaugeDeviation(&old, 3*time.Minute))
+
+	// the zero time saturates instead of overflowing: always too old
+	zero := Sample{Name: "zero", Value: 1, Host: "host"}
+	assert.True(t, m.GaugeDeviation(&zero, time.Minute))
+	assert.True(t, m.GaugeDeviation(&zero, time.Minute))
+	require.NoError(t, m.Count(&Sample{Name: "count", Value: 1, Time: time.Now().Add(-30 * time.Minute)}))
+
+	// the purge waits for maxAge since the previous one
+	m.purge = m.purge.Add(-2 * time.Hour)
+	counts, deviations := m.Purge()
+	assert.Zero(t, counts)
+	// only the zero time is older than maxAge
+	assert.Equal(t, 1., deviations)
+	assert.Len(t, m.deviation, 2)
+	assert.Len(t, m.counter, 1)
+}
+
+func TestElapsed(t *testing.T) {
+	assert.Equal(t, 3*time.Second, elapsed(int64(time.Second), int64(4*time.Second)))
+	assert.Equal(t, -3*time.Second, elapsed(int64(4*time.Second), int64(time.Second)))
+	assert.Equal(t, time.Duration(math.MaxInt64), elapsed(math.MinInt64, 1))
+	assert.Equal(t, time.Duration(math.MinInt64), elapsed(1, math.MinInt64))
+	assert.Equal(t, time.Duration(math.MaxInt64), elapsed(-1, math.MaxInt64))
+	assert.Equal(t, time.Duration(math.MinInt64+1), elapsed(0, math.MinInt64+1))
+}
+
+func TestMeasuresCountDoesNotAllocateTheSample(t *testing.T) {
+	ch := make(chan Series, 1)
+	m := NewMeasures(ch)
+	now := time.Now()
+	i := 0
+	allocs := testing.AllocsPerRun(100, func() {
+		i++
+		_ = m.Count(&Sample{Name: "metric", Value: float64(i), Time: now.Add(time.Duration(i) * time.Second), Host: "host"})
+		select {
+		case <-ch:
+		default:
+		}
+	})
+	// the points of the series only
+	assert.LessOrEqual(t, allocs, 1.)
 }

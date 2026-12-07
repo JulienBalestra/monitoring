@@ -63,6 +63,7 @@ Computes the delta between the current and previous sample (by hash). Only sends
 - Zero delta: the stored sample is updated, nothing is sent.
 - Negative delta: returns an error and keeps the old stored sample, so it keeps erroring until the value goes back above it.
 - Interval ≤ 0 (same or older timestamp): returns an error.
+- The interval is rounded to the second. Within a second of the series' previous count interval, the previous interval is kept: collections jitter, and a 9s count next to 10s ones would be a separate series in the payload.
 
 #### `CountWithNegativeReset(sample)`
 
@@ -72,11 +73,11 @@ Like `Count`, but silently resets on negative deltas instead of returning an err
 
 For values that are already a delta, not a running total. A zero value sends nothing, a negative value returns an error.
 - `IncrWithInterval` sends `Value` as a count over `interval`, the window it was counted in (e.g., the DNS queries logged during a collect interval). It keeps no state for the series.
-- `Incr` sends `Value` as a count over the time since the previous call of the same series; the first call has no interval.
+- `Incr` sends `Value` as a count over the time since the previous call of the same series, with the same jitter rule as `Count`; the first call has no interval.
 
 #### `Purge()`
 
-`Measures` keeps the value and time of each series, not the whole sample: its tags are not retained between collections. `Purge` removes the counter and deviation entries older than `maxAge` (default 12 hours) and returns how many were removed, as `(counts, deviations float64)`. It does nothing until `maxAge` has passed since the last purge, so it is cheap to call on every collection. Long-running collectors should call it to prevent unbounded memory growth.
+`Measures` keeps the value, time and last count interval of each series, not the whole sample: its tags are not retained between collections. The time is kept on the monotonic clock of `time.Now()`, so the intervals don't change when the wall clock jumps. `Purge` removes the counter and deviation entries older than `maxAge` (default 12 hours) and returns how many were removed, as `(counts, deviations float64)`. It does nothing until `maxAge` has passed since the last purge, so it is cheap to call on every collection. Long-running collectors should call it to prevent unbounded memory growth.
 
 #### `Delete(sample)` / `GetTotalSubmittedSeries()`
 

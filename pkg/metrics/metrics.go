@@ -46,9 +46,13 @@ type Sample struct {
 
 // point is what Measures keeps of a Sample between two collections.
 // Keeping the whole Sample would retain its name, host and tags for as long as the series lives.
+// It has no pointer: the GC doesn't scan the maps of Measures.
 type point struct {
 	value float64
-	time  time.Time
+	// at is the time of the sample, in nanoseconds since Measures.start
+	at int64
+	// interval is the interval of the last count of the series, in seconds, 0 if none
+	interval int32
 }
 
 type Measures struct {
@@ -56,6 +60,10 @@ type Measures struct {
 	deviation map[uint64]point
 	ch        chan Series
 
+	// start is the origin of the times of the points. It has the monotonic clock reading of time.Now():
+	// like Time.Sub, the intervals of samples from time.Now() don't change when the wall clock jumps,
+	// as on a router syncing it with NTP.
+	start           time.Time
 	purge           time.Time
 	maxAge          time.Duration
 	submittedSeries float64
@@ -63,17 +71,18 @@ type Measures struct {
 
 // Count returns the count series between s and newMetric, the next sample of the same series.
 func (s *Sample) Count(newMetric *Sample) (*Series, error) {
-	series, err := countSeries(s.Value, s.Time, newMetric)
+	series, err := countSeries(s.Value, s.Time, newMetric.Time.Sub(s.Time), 0, newMetric)
 	if err != nil {
 		return nil, err
 	}
 	return &series, nil
 }
 
-func countSeries(prevValue float64, prevTime time.Time, newSample *Sample) (Series, error) {
-	interval := newSample.Time.Sub(prevTime).Seconds()
-	if interval <= 0 {
-		return Series{}, fmt.Errorf("invalid interval for %q since %s: %.2f", newSample, prevTime.Format(time.RFC3339), interval)
+// countSeries returns the count series of newSample since the previous sample of the series, of prevValue at prevTime.
+// elapsed is the time between the two samples, prevInterval the interval of the last count of the series, 0 if none.
+func countSeries(prevValue float64, prevTime time.Time, elapsed time.Duration, prevInterval float64, newSample *Sample) (Series, error) {
+	if elapsed <= 0 {
+		return Series{}, invalidIntervalError(*newSample, prevTime, elapsed)
 	}
 	metricsValue := newSample.Value - prevValue
 	if metricsValue == 0 {
@@ -83,7 +92,24 @@ func countSeries(prevValue float64, prevTime time.Time, newSample *Sample) (Seri
 	if metricsValue < 0 {
 		return Series{}, errCountNegative
 	}
-	return newCountSeries(newSample, metricsValue, interval), nil
+	return newCountSeries(newSample, metricsValue, countInterval(elapsed, prevInterval)), nil
+}
+
+// invalidIntervalError takes the sample by value: formatting a pointer to the caller's sample would make it escape,
+// and every sample given to Count and Incr would be allocated on the heap, instead of only the failing ones.
+func invalidIntervalError(sample Sample, prevTime time.Time, elapsed time.Duration) error {
+	return fmt.Errorf("invalid interval for %q since %s: %.2f", &sample, prevTime.Format(time.RFC3339), elapsed.Seconds())
+}
+
+// countInterval returns the interval of a count over elapsed, in seconds: Datadog's resolution.
+// Within a second of prevInterval, the interval of the previous count of the series, it is prevInterval:
+// collections jitter, and two intervals make two series in the payload, like 9s and 10s for a 10s collector.
+func countInterval(elapsed time.Duration, prevInterval float64) float64 {
+	interval := math.Round(elapsed.Seconds())
+	if prevInterval != 0 && math.Abs(interval-prevInterval) <= 1 {
+		return prevInterval
+	}
+	return interval
 }
 
 func newCountSeries(newSample *Sample, value, interval float64) Series {
@@ -141,13 +167,39 @@ func NewMeasures(ch chan Series) *Measures {
 }
 
 func NewMeasuresWithMaxAge(ch chan Series, maxAge time.Duration) *Measures {
+	now := time.Now()
 	return &Measures{
 		counter:   make(map[uint64]point),
 		deviation: make(map[uint64]point),
 		ch:        ch,
-		purge:     time.Now(),
+		start:     now,
+		purge:     now,
 		maxAge:    maxAge,
 	}
+}
+
+// at returns the time of a point at t.
+func (m *Measures) at(t time.Time) int64 {
+	return int64(t.Sub(m.start))
+}
+
+// time returns the time of a point at at, for the error messages.
+func (m *Measures) time(at int64) time.Time {
+	return m.start.Add(time.Duration(at))
+}
+
+// elapsed returns the time from the point at from to the one at to.
+// Like Time.Sub, it saturates instead of overflowing: the times of the points are already saturated.
+func elapsed(from, to int64) time.Duration {
+	d := to - from
+	// the difference overflowed if from and to have different signs, and d hasn't the sign of to
+	if (from < 0) != (to < 0) && (d < 0) != (to < 0) {
+		if to < 0 {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	return time.Duration(d)
 }
 
 func (m *Measures) GetTotalSubmittedSeries() float64 {
@@ -160,14 +212,15 @@ func (m *Measures) Purge() (float64, float64) {
 	if time.Since(m.purge) < m.maxAge {
 		return counts, deviations
 	}
+	now := m.at(time.Now())
 	for key, p := range m.counter {
-		if time.Since(p.time) > m.maxAge {
+		if elapsed(p.at, now) > m.maxAge {
 			delete(m.counter, key)
 			counts++
 		}
 	}
 	for key, p := range m.deviation {
-		if time.Since(p.time) > m.maxAge {
+		if elapsed(p.at, now) > m.maxAge {
 			delete(m.deviation, key)
 			deviations++
 		}
@@ -202,10 +255,10 @@ func (m *Measures) Gauge(newSample *Sample) {
 func (m *Measures) GaugeDeviation(newSample *Sample, maxAge time.Duration) bool {
 	h := newSample.Hash()
 	old, ok := m.deviation[h]
-	if ok && newSample.Value == old.value && time.Since(old.time) < maxAge {
+	if ok && newSample.Value == old.value && elapsed(old.at, m.at(time.Now())) < maxAge {
 		return false
 	}
-	m.deviation[h] = point{value: newSample.Value, time: newSample.Time}
+	m.deviation[h] = point{value: newSample.Value, at: m.at(newSample.Time)}
 	m.Gauge(newSample)
 	return true
 }
@@ -215,18 +268,20 @@ func (m *Measures) GaugeDeviation(newSample *Sample, maxAge time.Duration) bool 
 // A zero value sends nothing, a negative value returns an error.
 func (m *Measures) Incr(newSample *Sample) error {
 	h := newSample.Hash()
+	at := m.at(newSample.Time)
 	interval := 0.
 	old, ok := m.counter[h]
 	if ok {
-		interval = newSample.Time.Sub(old.time).Seconds()
-		if interval <= 0 {
-			return fmt.Errorf("invalid interval for %q since %s: %.2f", newSample, old.time.Format(time.RFC3339), interval)
+		d := elapsed(old.at, at)
+		if d <= 0 {
+			return invalidIntervalError(*newSample, m.time(old.at), d)
 		}
+		interval = countInterval(d, float64(old.interval))
 	}
 	if newSample.Value < 0 {
 		return errCountNegative
 	}
-	m.counter[h] = point{value: newSample.Value, time: newSample.Time}
+	m.counter[h] = point{value: newSample.Value, at: at, interval: int32(interval)}
 	if newSample.Value == 0 {
 		return nil
 	}
@@ -258,14 +313,17 @@ func (m *Measures) CountWithNegativeReset(newSample *Sample) error {
 
 func (m *Measures) count(newSample *Sample, resetNegative bool) error {
 	h := newSample.Hash()
-	newPoint := point{value: newSample.Value, time: newSample.Time}
+	at := m.at(newSample.Time)
 	old, ok := m.counter[h]
 	if !ok {
-		m.counter[h] = newPoint
+		m.counter[h] = point{value: newSample.Value, at: at}
 		return nil
 	}
-	s, err := countSeries(old.value, old.time, newSample)
+	// a zero or reset count keeps the interval of the last count
+	newPoint := point{value: newSample.Value, at: at, interval: old.interval}
+	s, err := countSeries(old.value, m.time(old.at), elapsed(old.at, at), float64(old.interval), newSample)
 	if err == nil {
+		newPoint.interval = int32(s.Interval)
 		m.counter[h] = newPoint
 		m.submit(s)
 		return nil
