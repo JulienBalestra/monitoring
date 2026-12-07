@@ -105,6 +105,8 @@ type Client struct {
 	zw  *zlib.Writer
 	// lastPayloadSize is the size of the last compressed payload, to size the next buffer, protected by zmu
 	lastPayloadSize int
+	// encBuf holds the JSON of the series before their compression, protected by zmu
+	encBuf []byte
 }
 
 func NewClient(conf *Config) *Client {
@@ -471,13 +473,16 @@ func (c *Client) SendSeries(ctx context.Context, series []metrics.Series) error 
 
 var (
 	payloadStart = []byte(`{"series":[`)
-	payloadComma = []byte(",")
 	payloadEnd   = []byte("]}\n")
 )
 
+// encodeFlushSize is the size of encoded series compressSeries buffers before writing them to the compressor:
+// big enough to make few calls to zlib, small enough to keep encBuf small on routers.
+const encodeFlushSize = 32 << 10
+
 // compressSeries returns the zlib compressed JSON Payload of series.
-// The series are encoded one by one into the compressor: the uncompressed payload, megabytes after an outage,
-// is never held in memory. It costs about 8% more CPU than a single Encode of the Payload.
+// The series are encoded by appendSeries into encBuf, written to the compressor every encodeFlushSize:
+// the uncompressed payload, megabytes after an outage, is never held in memory.
 func (c *Client) compressSeries(series []metrics.Series) (*bytes.Buffer, error) {
 	c.zmu.Lock()
 	defer c.zmu.Unlock()
@@ -492,27 +497,33 @@ func (c *Client) compressSeries(series []metrics.Series) (*bytes.Buffer, error) 
 	} else {
 		c.zw.Reset(zb)
 	}
-	_, err := c.zw.Write(payloadStart)
-	if err != nil {
-		return nil, err
-	}
-	enc := json.NewEncoder(c.zw)
+	b := append(c.encBuf[:0], payloadStart...)
+	var err error
 	for i := range series {
 		if i > 0 {
-			_, err = c.zw.Write(payloadComma)
-			if err != nil {
-				return nil, err
-			}
+			b = append(b, ',')
 		}
-		// the encoder ends each value with a newline, a valid JSON whitespace
-		err = enc.Encode(&series[i])
+		b, err = appendSeries(b, &series[i])
 		if err != nil {
 			return nil, err
 		}
+		if len(b) < encodeFlushSize {
+			continue
+		}
+		_, err = c.zw.Write(b)
+		if err != nil {
+			return nil, err
+		}
+		b = b[:0]
 	}
-	_, err = c.zw.Write(payloadEnd)
+	b = append(b, payloadEnd...)
+	_, err = c.zw.Write(b)
 	if err != nil {
 		return nil, err
+	}
+	// kept for the next payload, unless a series with many points grew it far past the flush size
+	if cap(b) <= 2*encodeFlushSize {
+		c.encBuf = b[:0]
 	}
 	err = c.zw.Close()
 	if err != nil {
