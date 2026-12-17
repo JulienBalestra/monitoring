@@ -16,6 +16,7 @@ import (
 	"github.com/JulienBalestra/monitoring/pkg/datadog/forward"
 	"github.com/JulienBalestra/monitoring/pkg/tagger"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 // DefaultChanSize buffers the series sent by the collectors to the Datadog client:
@@ -32,8 +33,38 @@ func NewDefaultConfig() *Config {
 			ClientMetrics: &datadog.ClientMetrics{},
 			ChanSize:      DefaultChanSize,
 		},
-		ZapConfig: zapconfig.NewZapConfig(),
+		ZapConfig: newZapConfig(),
 	}
+}
+
+// newZapConfig returns the zap configuration of zapconfig, with keys the Datadog logs intake reads
+// without a pipeline: the date in timestamp, as epoch milliseconds, the status in level and the body in message.
+func newZapConfig() *zap.Config {
+	c := zapconfig.NewZapConfig()
+	c.EncoderConfig.TimeKey = "timestamp"
+	c.EncoderConfig.EncodeTime = epochMillisTimeEncoder
+	c.EncoderConfig.LevelKey = "level"
+	c.EncoderConfig.EncodeLevel = levelEncoder
+	c.EncoderConfig.MessageKey = "message"
+	return c
+}
+
+// levelEncoder encodes the zap levels in lowercase, but dpanic and panic as critical and alert:
+// Datadog reads a status starting with "d" as debug, and an unknown one, like panic, as info.
+func levelEncoder(l zapcore.Level, enc zapcore.PrimitiveArrayEncoder) {
+	switch l {
+	case zapcore.DPanicLevel:
+		enc.AppendString("critical")
+	case zapcore.PanicLevel:
+		enc.AppendString("alert")
+	default:
+		zapcore.LowercaseLevelEncoder(l, enc)
+	}
+}
+
+// epochMillisTimeEncoder encodes t as integer epoch milliseconds, the epoch format of the Datadog log dates.
+func epochMillisTimeEncoder(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
+	enc.AppendInt64(t.UnixMilli())
 }
 
 type Config struct {
@@ -93,7 +124,8 @@ func NewMonitoring(conf *Config) (*Monitoring, error) {
 	if err != nil {
 		return nil, err
 	}
-	logger = logger.With(zap.String("host", conf.Hostname))
+	// the host of the logs in Datadog, like the host tags
+	logger = logger.With(zap.String("host", conf.DatadogClientConfig.Host))
 	zap.ReplaceGlobals(logger)
 	zap.RedirectStdLog(logger)
 	return &Monitoring{

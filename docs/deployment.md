@@ -265,9 +265,11 @@ Output paths are configured via `--log-output` (comma-separated). The default is
 | `/path/to/file` | Append to a file |
 | `datadog://zap` | Forward logs to the Datadog Logs API |
 
-`datadog://zap` buffers the logs in memory and sends them every minute, or sooner once 1MB is buffered, and again on exit. While Datadog can't be reached, it retries every minute, keeps up to 4MB and drops older logs beyond that.
+`datadog://zap` buffers the logs in memory and sends them to the Datadog Logs intake v2 every minute, or sooner once 1MB is buffered, and again on exit. While Datadog can't be reached, it retries every minute, keeps up to the newest 4MB and drops the oldest lines beyond that, 512KB at a time. The logs Datadog rejects for good, like with an invalid API key, are dropped with an error log.
 
-Logs are JSON lines with the keys `ts` (epoch seconds), `l` (level), `m` (message), `c` (caller) and `host`, with zap's production sampling. Log levels: `debug`, `info`, `warn`, `error`, `dpanic`, `panic`, `fatal`.
+Logs are JSON lines with the keys `timestamp` (epoch milliseconds), `level`, `message`, `c` (caller) and `host`, with zap's production sampling. Datadog reads the date, the status and the body of the logs from them, without a pipeline. Log levels: `debug`, `info`, `warn`, `error`, `dpanic`, `panic`, `fatal`; `dpanic` and `panic` are written `critical` and `alert`, statuses Datadog knows.
+
+The logs are dated with the host's clock, and Datadog drops the logs older than 18 hours: on a router without a real-time clock, the logs written at boot before NTP syncs the clock are lost, like the metrics. So are the logs kept through an outage longer than 18 hours.
 
 Data goes to the Datadog US1 site (`api.datadoghq.com`, `http-intake.logs.datadoghq.com`); there is no option for other sites.
 

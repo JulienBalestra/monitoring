@@ -97,15 +97,17 @@ Every collector constructor calls `collector.WithDefaults()`, which merges the Y
 
 `--datadog-host-tags` are sent by a goroutine of the Datadog client, so the series loop never waits for them. The first update happens after the first successful series flush, once the host is known to Datadog, then every hour. The client calls `PUT /api/v1/tags/hosts/<hostname>`, which requires the APP key.
 
-A failed update is retried after 1 minute, doubling up to 1 hour; a `404` is retried too, since a new host can take a moment to appear. A `400`, `401` or `403` stops the updates with an error log, because retrying can't fix the tags or the keys.
+A failed update is retried after 1 minute, doubling up to 1 hour; a `404` is retried too, since a new host can take a moment to appear. A `400`, `401`, `403` or `413` stops the updates with an error log, because retrying can't fix the tags or the keys.
 
 ## Logs
 
-With `datadog://zap` in `--log-output` (the default), the zap sink in `pkg/datadog/forward/` buffers the JSON log lines. It sends them zlib-compressed to the Datadog Logs intake:
+With `datadog://zap` in `--log-output` (the default), the zap sink in `pkg/datadog/forward/` buffers the JSON log lines. It sends them to the Datadog Logs intake v2 (`/api/v2/logs`) as zlib-compressed JSON arrays of at most 1000 logs, the intake limit, in as many requests as needed:
 - every minute, or as soon as 1MB is buffered;
 - at exit, when `exit.Exit()` syncs the logger.
 
-The sending happens in a background goroutine, outside zap's sink lock. When Datadog can't be reached, failed batches are kept and retried on the next minute, not sooner, up to 4MB buffered in total: one batch stays under the 5MB intake limit. Beyond that, logs are dropped and a warning reports the dropped bytes. The exit sync waits for an in-flight send, then sends what is left.
+The sending happens in a background goroutine, outside zap's sink lock. When Datadog can't be reached, the unsent logs are kept and retried on the next minute, not sooner. The buffer keeps up to the newest 4MB: beyond that, the oldest lines are dropped, 512KB at a time, and a warning reports the dropped bytes after the next successful send. The logs of a request Datadog rejects for good (`400`, `401`, `403`, `413`) are dropped with an error log instead of being retried forever; the next requests wait for the next minute. The exit sync waits for an in-flight send, then sends what is left, within 45s.
+
+The log keys are the ones the intake reads without a pipeline: `timestamp` (epoch milliseconds) for the date, `level` for the status, `message` for the body, and `host`, the Datadog host of the host tags. The `dpanic` and `panic` levels are written `critical` and `alert`: Datadog would read them as `debug` and `info`. A log is dated with the host's clock when it was written, not when it reached Datadog, which drops the logs older than 18 hours: the logs written before the clock is synced, like at boot on a router without a real-time clock, are lost, like the metrics.
 
 ## Signal Handling
 

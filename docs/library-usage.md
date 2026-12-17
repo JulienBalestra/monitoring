@@ -91,9 +91,9 @@ c := datadog.NewClient(&datadog.Config{
 
 | Method | Description |
 |--------|-------------|
-| `Run(ctx)` | Background loop: reads from `ChanSeries`, aggregates, sends every `SendInterval`. Sends `HostTags` in a goroutine after the first successful flush, then hourly; failures are retried with backoff, and `400`/`401`/`403` stop the updates. Flushes pending series, including the ones buffered in `ChanSeries`, on context cancellation (5s timeout). Run in a goroutine. |
+| `Run(ctx)` | Background loop: reads from `ChanSeries`, aggregates, sends every `SendInterval`. Sends `HostTags` in a goroutine after the first successful flush, then hourly; failures are retried with backoff, and `400`/`401`/`403`/`413` stop the updates. Flushes pending series, including the ones buffered in `ChanSeries`, on context cancellation (5s timeout). Run in a goroutine. |
 | `SendSeries(ctx, []Series)` | Synchronous send. Compresses with zlib and POSTs to Datadog API. |
-| `SendLogs(ctx, *bytes.Buffer)` | Send logs to Datadog Logs API. The buffer must already be zlib-compressed (the [log forwarder](#forwarding-logs) does it). |
+| `SendLogs(ctx, *bytes.Buffer)` | Send logs to the Datadog Logs API v2. The buffer must be a zlib-compressed JSON array of at most 1000 logs, under 5MB uncompressed (the [log forwarder](#forwarding-logs) builds it). |
 | `UpdateHostTags(ctx, []string)` | Replace the host tags of `Host` in Datadog (requires APP key). Plain JSON, no compression. |
 | `MetricClientUp(host, tags...)` | Send a `client.up` gauge (value 1) via the channel. Blocks until `Run` reads it. |
 | `MetricClientShutdown(ctx, host, tags...)` | Send a `client.shutdown` gauge synchronously. |
@@ -192,8 +192,11 @@ t.Purge(tagger.DefaultMaxAge)
 
 ```go
 import (
+    "time"
+
     "github.com/JulienBalestra/monitoring/pkg/datadog/forward"
     "go.uber.org/zap"
+    "go.uber.org/zap/zapcore"
 )
 
 // once per process: zap sinks are registered globally
@@ -203,15 +206,20 @@ if err != nil {
 }
 zc := zap.NewProductionConfig()
 zc.OutputPaths = append(zc.OutputPaths, forward.DatadogZapOutput) // "datadog://zap"
+// keys Datadog reads without a pipeline: the date in epoch milliseconds, the body, and zap's "level"
+zc.EncoderConfig.TimeKey = "timestamp"
+zc.EncoderConfig.EncodeTime = func(t time.Time, enc zapcore.PrimitiveArrayEncoder) { enc.AppendInt64(t.UnixMilli()) }
+zc.EncoderConfig.MessageKey = "message"
 logger, err := zc.Build()
 if err != nil {
     panic(err)
 }
+logger = logger.With(zap.String("host", "my-host")) // the intake reads the host of each log from it
 defer logger.Sync() // sends the logs still buffered
 logger.Info("hello from my program")
 ```
 
-The sink buffers the log lines and sends them in a background goroutine every minute, or as soon as 1MB is buffered. After a failed send, it only retries on the next minute. `Sync()` waits for an in-flight send, then sends what is left, with its own 45s timeout. When Datadog can't be reached, failed batches are kept up to 4MB in total, under the 5MB intake limit; beyond that, logs are dropped. Cancelling the context stops the background sending, and `Sync()` still works afterwards.
+The sink buffers the log lines and sends them in a background goroutine every minute, or as soon as 1MB is buffered, as JSON arrays of at most 1000 logs per request. Use the JSON encoder: a line that isn't a valid JSON object is sent as the `message` of one, and dropped if that doesn't fit in a request. After a failed send, it only retries the unsent logs, on the next minute. When Datadog can't be reached, the buffer keeps up to the newest 4MB and drops the oldest lines beyond that, 512KB at a time. The logs of a request failing with an error whose `Permanent() bool` method returns true, like the client's errors for a `400`, `401`, `403` or `413`, are dropped instead of being retried; the next requests wait for the next minute. `Sync()` waits for an in-flight send, then sends what is left, within 45s in total; each request is also bounded by the client's 15s timeout. Cancelling the context stops the background sending, and `Sync()` still works afterwards.
 
 ## Design Notes
 

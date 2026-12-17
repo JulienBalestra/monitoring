@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -143,7 +144,12 @@ func TestRunHostTagsStopsOnPermanentErrors(t *testing.T) {
 }
 
 func TestIsPermanent(t *testing.T) {
+	assert.True(t, isPermanent(&statusError{statusCode: http.StatusBadRequest}))
+	assert.True(t, isPermanent(&statusError{statusCode: http.StatusUnauthorized}))
 	assert.True(t, isPermanent(&statusError{statusCode: http.StatusForbidden}))
+	assert.True(t, isPermanent(&statusError{statusCode: http.StatusRequestEntityTooLarge}))
+	assert.True(t, isPermanent(fmt.Errorf("wrapped: %w", &statusError{statusCode: http.StatusForbidden})))
+	assert.False(t, isPermanent(&statusError{statusCode: http.StatusTooManyRequests}))
 	assert.False(t, isPermanent(&statusError{statusCode: http.StatusNotFound}))
 	assert.False(t, isPermanent(&statusError{statusCode: http.StatusServiceUnavailable}))
 	assert.False(t, isPermanent(context.DeadlineExceeded))
@@ -300,7 +306,7 @@ func TestAPIKeyNotInURLs(t *testing.T) {
 	for _, u := range []string{c.seriesURL, c.logsURL, c.hostTagsURL} {
 		assert.NotContains(t, u, testAPIKey)
 	}
-	assert.Equal(t, "https://http-intake.logs.datadoghq.com/v1/input?hostname=my+router", c.logsURL)
+	assert.Equal(t, "https://http-intake.logs.datadoghq.com/api/v2/logs", c.logsURL)
 	assert.Equal(t, "https://api.datadoghq.com/api/v1/tags/hosts/my%20router", c.hostTagsURL)
 
 	// a connection error
@@ -338,6 +344,43 @@ func TestSendErrorStatus(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to send logs status code: 403")
 	assert.Equal(t, float64(1), c.Stats.SentLogsErrors)
+}
+
+func TestSendLogs(t *testing.T) {
+	const logs = `[{"message":"hello","host":"router"}]`
+	var zb bytes.Buffer
+	zw := zlib.NewWriter(&zb)
+	_, err := zw.Write([]byte(logs))
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	compressedLen := zb.Len()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, testAPIKey, r.Header.Get(headerAPIKey))
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		assert.Equal(t, "deflate", r.Header.Get("Content-Encoding"))
+		zr, err := zlib.NewReader(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+		b, err := io.ReadAll(zr)
+		assert.NoError(t, err)
+		assert.Equal(t, logs, string(b))
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	c := NewClient(&Config{Host: "router", DatadogAPIKey: testAPIKey})
+	c.logsURL = srv.URL
+	c.httpClient = srv.Client()
+
+	require.NoError(t, c.SendLogs(context.Background(), &zb))
+	assert.Equal(t, float64(compressedLen), c.Stats.SentLogsBytes)
+	assert.Zero(t, c.Stats.SentLogsErrors)
+
+	// nothing to send
+	require.NoError(t, c.SendLogs(context.Background(), &bytes.Buffer{}))
+	assert.Equal(t, float64(compressedLen), c.Stats.SentLogsBytes)
 }
 
 // A closed ChanSeries ends Run, after sending the pending series: it must not spin, nor wait for ctx.

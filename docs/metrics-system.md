@@ -124,7 +124,7 @@ The other endpoints:
 
 | Payload | Request |
 |---------|---------|
-| Logs | `POST https://http-intake.logs.datadoghq.com/v1/input?hostname=<host>`, `DD-API-KEY` header, zlib-compressed `text/plain` (the caller compresses, see `pkg/datadog/forward/`) |
+| Logs | `POST https://http-intake.logs.datadoghq.com/api/v2/logs`, `DD-API-KEY` header, zlib-compressed JSON array of at most 1000 logs (`Content-Type: application/json`, `Content-Encoding: deflate`; the caller builds and compresses it, see `pkg/datadog/forward/`) |
 | Host tags | `PUT https://api.datadoghq.com/api/v1/tags/hosts/<host>`, plain JSON, `DD-API-KEY` and `DD-APPLICATION-KEY` headers |
 
 All endpoints are on the US1 Datadog site (`datadoghq.com`). The HTTP client times out after 15s, honors the `HTTPS_PROXY` environment variables, and verifies TLS certificates. `pkg/datadog` imports `golang.org/x/crypto/x509roots/fallback`: its embedded Mozilla roots are used only when the system has none, like on DD-WRT (about 130-200KB of binary). An error response is truncated to 4KB in the error message.

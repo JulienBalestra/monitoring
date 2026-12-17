@@ -130,8 +130,9 @@ func NewClient(conf *Config) *Client {
 		// no key in the URLs, see headerAPIKey
 		seriesURL:   "https://api.datadoghq.com/api/v1/series",
 		hostTagsURL: "https://api.datadoghq.com/api/v1/tags/hosts/" + url.PathEscape(conf.Host),
-		logsURL:     "https://http-intake.logs.datadoghq.com/v1/input?hostname=" + url.QueryEscape(conf.Host),
-		ChanSeries:  make(chan metrics.Series, conf.ChanSize),
+		// the logs carry their host in a host attribute, the monitoring daemon's logger adds it
+		logsURL:    "https://http-intake.logs.datadoghq.com/api/v2/logs",
+		ChanSeries: make(chan metrics.Series, conf.ChanSize),
 
 		hostTagsRefresh:  hostTagsRefresh,
 		hostTagsMinRetry: hostTagsMinRetry,
@@ -157,17 +158,21 @@ type statusError struct {
 
 func (e *statusError) Error() string { return e.msg }
 
-// isPermanent reports whether retrying the request can't fix err: a bad request, or invalid keys.
-func isPermanent(err error) bool {
-	var s *statusError
-	if !errors.As(err, &s) {
-		return false
-	}
-	switch s.statusCode {
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+// Permanent reports whether retrying the request can't fix the error:
+// a bad request, invalid keys, or a payload too large.
+// The log forwarder drops the logs Datadog rejects with such an error.
+func (e *statusError) Permanent() bool {
+	switch e.statusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestEntityTooLarge:
 		return true
 	}
 	return false
+}
+
+// isPermanent reports whether err is a *statusError that retrying the request can't fix.
+func isPermanent(err error) bool {
+	var s *statusError
+	return errors.As(err, &s) && s.Permanent()
 }
 
 func (c *Client) UpdateHostTags(ctx context.Context, tags []string) error {
@@ -547,6 +552,8 @@ func (c *Client) compressSeries(series []metrics.Series) (*bytes.Buffer, error) 
 	return zb, nil
 }
 
+// SendLogs sends buffer to the Datadog logs intake: a zlib compressed JSON array of at most 1000 logs,
+// under 5MB uncompressed. pkg/datadog/forward builds it from the zap JSON lines.
 func (c *Client) SendLogs(ctx context.Context, buffer *bytes.Buffer) error {
 	bufferLen := buffer.Len()
 	if bufferLen == 0 {
@@ -559,7 +566,7 @@ func (c *Client) SendLogs(ctx context.Context, buffer *bytes.Buffer) error {
 		return err
 	}
 
-	req.Header.Set(contentType, "text/plain")
+	req.Header.Set(contentType, typeApplicationJson)
 	req.Header.Set(contentEncoding, encodingDeflate)
 	err = c.do(req)
 	if err != nil {
