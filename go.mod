@@ -1,9 +1,9 @@
 module github.com/JulienBalestra/monitoring
 
-go 1.26.0
+go 1.27
 
 require (
-	github.com/JulienBalestra/dry v0.7.0
+	github.com/JulienBalestra/dry v0.8.0
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/matttproud/golang_protobuf_extensions/v2 v2.0.0
 	github.com/miekg/dns v1.1.74
